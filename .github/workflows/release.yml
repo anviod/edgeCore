@@ -4,6 +4,12 @@ on:
   push:
     tags:
       - 'v*'  # 推送以 v 开头的 tag 时触发，例如 v0.0.11
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: '要构建的 tag（可空，空则用 git describe）'
+        required: false
+        default: ''
 
 permissions:
   contents: write  # 授予创建 Release 的权限
