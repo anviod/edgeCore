@@ -1,6 +1,8 @@
 module github.com/anviod/edgeCore
 
-go 1.27.4
+go 1.26.4
+
+toolchain go1.27.4
 
 require (
 	github.com/anviod/EtherCAT v1.0.3

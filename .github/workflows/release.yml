@@ -22,7 +22,7 @@ jobs:
       - name: Set up Go
         uses: actions/setup-go@v7
         with:
-          go-version: '1.26.4'
+          go-version: '1.27'
           check-latest: true
           cache: false  # 关闭 Go 缓存，避免 GitHub 缓存损坏导致 tar 恢复失败（Cannot open: File exists）
 
