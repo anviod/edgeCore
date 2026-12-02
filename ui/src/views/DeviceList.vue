@@ -30,6 +30,15 @@
             <template #icon><IconPlus /></template>
             批量新增从站
           </a-button>
+          <a-button type="outline" size="small" @click="triggerExport">
+            <template #icon><IconDownload /></template>
+            导出通道
+          </a-button>
+          <a-button type="outline" size="small" @click="triggerImport">
+            <template #icon><IconUpload /></template>
+            导入通道
+          </a-button>
+          <input ref="importFileRef" type="file" accept=".json,.xlsx" style="display:none" @change="onImportFile" />
           <a-button type="primary" size="small" @click="openDialog()">
             <template #icon><IconPlus /></template>
             新增设备
@@ -755,6 +764,13 @@
         </a-table>
       </div>
     </a-modal>
+
+    <ImportPreviewDialog
+      v-model:visible="importPreviewVisible"
+      :preview="importPreview"
+      :submitting="importSubmitting"
+      @confirm="doImport"
+    />
   </div>
 </template>
 
@@ -765,8 +781,9 @@ import { Message } from '@arco-design/web-vue'
 import {
   IconArrowLeft, IconPlus, IconDelete, IconScan, IconList, IconThunderbolt,
   IconSettings, IconHistory, IconSearch, IconEye, IconLink,
-  IconClockCircle
+  IconClockCircle, IconDownload, IconUpload
 } from '@arco-design/web-vue/es/icon'
+import ImportPreviewDialog from '@/components/common/ImportPreviewDialog.vue'
 import request from '@/utils/request'
 import { devicePointsRoutePath, channelDeviceApiPath, isPathSafeId } from '@/utils/deviceRoute'
 import { generateShortId } from '@/utils/shortId'
@@ -787,6 +804,102 @@ const channelMetrics = ref(null)
 const loading = ref(false)
 const channelId = route.params.channelId
 const channelProtocol = computed(() => channelInfo.value?.protocol || '')
+const importFileRef = ref(null)
+const importPreviewVisible = ref(false)
+const importPreview = ref(null)
+const importSubmitting = ref(false)
+const importPendingFile = ref(null)
+
+// 下载 blob 工具
+const downloadBlob = (blob, filename) => {
+  const url = URL.createObjectURL(blob)
+  const a = document.createElement('a')
+  a.href = url
+  a.download = filename
+  document.body.appendChild(a)
+  a.click()
+  document.body.removeChild(a)
+  setTimeout(() => URL.revokeObjectURL(url), 1000)
+}
+
+const triggerExport = async () => {
+  try {
+    const resp = await request.get(`/channels/${channelId}/devices/export?format=xlsx`, {
+      responseType: 'blob'
+    })
+    const cd = resp.headers?.['content-disposition'] || resp.headers?.['Content-Disposition'] || ''
+    const m = cd.match(/filename="?([^"]+)"?/)
+    const name = m ? m[1] : `channel_${channelId}_${Date.now()}.xlsx`
+    downloadBlob(new Blob([resp.data]), name)
+    Message.success('导出成功')
+  } catch (e) {
+    Message.error('导出失败: ' + (e.message || '未知错误'))
+  }
+}
+
+const triggerImport = () => {
+  importFileRef.value?.click()
+}
+
+const onImportFile = async (e) => {
+  const file = e.target.files?.[0]
+  e.target.value = ''
+  if (!file) return
+  importPendingFile.value = file
+
+  try {
+    const fd = new FormData()
+    fd.append('file', file)
+    const pv = await request.post(
+      `/channels/${channelId}/devices/import-preview`,
+      fd,
+      { headers: { 'Content-Type': 'multipart/form-data' } }
+    )
+    importPreview.value = pv
+    importPreviewVisible.value = true
+  } catch (e) {
+    let msg = e.message || '未知错误'
+    if (e.response?.data instanceof Blob) {
+      try { msg = await e.response.data.text() } catch {}
+    }
+    Message.error('解析失败: ' + msg)
+    importPendingFile.value = null
+  }
+}
+
+const doImport = async ({ replace }) => {
+  const file = importPendingFile.value
+  if (!file) return
+  importSubmitting.value = true
+  try {
+    const fd = new FormData()
+    fd.append('file', file)
+    const resp = await request.post(
+      `/channels/${channelId}/devices/import?replace=${replace}`,
+      fd,
+      { headers: { 'Content-Type': 'multipart/form-data' } }
+    )
+    Message.success(`导入完成：新增 ${resp.created || 0}，更新 ${resp.updated || 0}，失败 ${resp.failed || 0}`)
+    importPreviewVisible.value = false
+    await reloadDevices()
+  } catch (e) {
+    let msg = e.message || '未知错误'
+    if (e.response?.data instanceof Blob) {
+      try { msg = await e.response.data.text() } catch {}
+    }
+    Message.error('导入失败: ' + msg)
+  } finally {
+    importSubmitting.value = false
+    importPendingFile.value = null
+  }
+}
+
+const reloadDevices = async () => {
+  try {
+    const data = await request.get(`/channels/${channelId}/devices?include_points=true`)
+    devices.value = Array.isArray(data) ? data : (data?.devices || [])
+  } catch {}
+}
 const listDetailMetaText = computed(() => formatListDetailMetaText({
   channelId,
   deviceCount: devices.value.length,

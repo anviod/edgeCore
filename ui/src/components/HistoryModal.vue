@@ -12,7 +12,7 @@
     <template #footer>
       <a-space>
         <a-button @click="onClose">关闭</a-button>
-        <a-button @click="downloadHistoryCSV" :disabled="historyData.length === 0">导出 CSV</a-button>
+        <a-button @click="downloadHistoryXLSX" :disabled="historyData.length === 0">导出 Excel</a-button>
         <a-button type="primary" :loading="historyLoading" @click="fetchHistory">查询</a-button>
       </a-space>
     </template>
@@ -140,6 +140,7 @@ import { ref, watch, computed, reactive } from 'vue'
 import { Message } from '@arco-design/web-vue'
 import { IconFilter, IconSearch } from '@arco-design/web-vue/es/icon'
 import request from '@/utils/request'
+import { exportXLSX } from '@/utils/xlsx'
 
 const MAX_HISTORY_LIMIT = 1000
 
@@ -396,37 +397,25 @@ const copyToClipboard = (text) => {
   })
 }
 
-const escapeCsv = (value) => {
-  const text = value == null ? '' : String(value)
-  if (/[",\n]/.test(text)) {
-    return `"${text.replace(/"/g, '""')}"`
-  }
-  return text
-}
+const escapeCsv = (value) => value == null ? '' : String(value) // 保留：其他地方若有用则安全退化为纯转字符串
 
-const downloadHistoryCSV = () => {
+const downloadHistoryXLSX = () => {
   if (historyData.value.length === 0) {
     Message.warning('无数据可导出')
     return
   }
-
   const visibleHeaders = historyHeaders.value.filter(h => selectedColumns.value.includes(h.key))
   const headers = ['时间', ...visibleHeaders.map(h => h.title)]
   const rows = historyData.value.map(row => {
     const line = [formatHistoryTime(row.ts)]
     visibleHeaders.forEach(header => {
-      line.push(row.data?.[historyPointKey(header)] ?? '')
+      const v = row.data?.[historyPointKey(header)]
+      line.push(v == null ? '' : v)
     })
-    return line.map(escapeCsv).join(',')
+    return line
   })
-
-  const csvContent = '\uFEFF' + [headers.map(escapeCsv).join(','), ...rows].join('\n')
-  const blob = new Blob([csvContent], { type: 'text/csv;charset=utf-8;' })
-  const link = document.createElement('a')
-  link.href = URL.createObjectURL(blob)
-  link.download = `${historyDevice.value?.name || 'device'}_history_${new Date().toISOString().slice(0, 10)}.csv`
-  link.click()
-  URL.revokeObjectURL(link.href)
+  const filename = `${historyDevice.value?.name || 'device'}_history_${new Date().toISOString().slice(0, 10)}`
+  exportXLSX(filename, 'History', headers, rows, [20, ...visibleHeaders.map(() => 18)])
 }
 </script>
 

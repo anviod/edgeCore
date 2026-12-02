@@ -32,6 +32,7 @@
           :min="1"
           :max="255"
           placeholder="自动"
+          @change="updateAddress"
         />
       </div>
       <div class="form-field">
@@ -61,6 +62,7 @@
 
 <script setup>
 import { ref, watch } from 'vue'
+import { normalizeRegisterType as normalizeGroupKey } from '@/utils/modbusRegisterGroups'
 
 const props = defineProps({
   form: {
@@ -75,8 +77,17 @@ const props = defineProps({
 
 const emit = defineEmits(['update:form'])
 
-const registerType = ref(props.form.register_type || 'holding')
-const registerIndex = ref(parseInt(props.form.address) || 0)
+// 后端 register_type 可能返回全称（如 "Coils (outputs)"），归一化为下拉短 key
+const GROUP_TO_UI = { coil: 'coil', discrete_input: 'discrete', input: 'input', holding: 'holding' }
+
+const resolveStartAddress = () => {
+  const raw = props.deviceInfo?.config?.start_address ?? props.deviceInfo?.config?.address_base ?? 0
+  return Number(raw) || 0
+}
+
+const registerType = ref(GROUP_TO_UI[normalizeGroupKey(props.form.register_type, props.form)] || 'holding')
+// 存储的是 PDU 偏移，回显需叠加基准地址
+const registerIndex = ref((parseInt(props.form.address) || 0) + resolveStartAddress())
 const registerOffset = ref(0)
 const functionCode = ref(props.form.function_code || 3)
 const registerIndexError = ref('')
@@ -89,15 +100,9 @@ const registerTypes = [
   { label: 'DISCRETE_INPUT (离散输入)', value: 'discrete' },
 ]
 
-const getRegisterIndexMin = () => {
-  const startAddress = props.deviceInfo?.config?.start_address || props.deviceInfo?.config?.address_base || 0
-  return startAddress
-}
+const getRegisterIndexMin = () => resolveStartAddress()
 
-const getRegisterIndexMax = () => {
-  const startAddress = props.deviceInfo?.config?.start_address || props.deviceInfo?.config?.address_base || 0
-  return startAddress + 65535
-}
+const getRegisterIndexMax = () => resolveStartAddress() + 65535
 
 const validateRegisterIndex = () => {
   const idx = parseInt(registerIndex.value) || 0
@@ -125,7 +130,7 @@ const updateAddress = () => {
   const offset = parseInt(registerOffset.value) || 0
   let address = 0
 
-  const startAddress = props.deviceInfo?.config?.start_address || props.deviceInfo?.config?.address_base || 0
+  const startAddress = resolveStartAddress()
 
   if (idx < startAddress) {
     registerIndexError.value = `地址不能小于基准地址 ${startAddress}`

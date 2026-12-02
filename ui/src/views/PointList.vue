@@ -14,9 +14,13 @@
 
       <div class="header-right header-actions point-header-actions">
         <a-space size="small" wrap>
-          <a-button v-if="channelProtocol && channelProtocol.includes('modbus')" type="outline" status="warning" size="small" @click="openRegisterBlockDialog">
+          <a-button v-if="channelProtocol && channelProtocol.includes('modbus')" type="outline" status="warning" size="small" @click="batchAddVisible = true">
             <template #icon><IconPlus /></template>
-            批量创建寄存器
+            批量创建寄存器区块
+          </a-button>
+          <a-button v-if="lastAdded.ids.length" type="outline" status="normal" size="small" @click="undoLastBatch">
+            <template #icon><IconUndo /></template>
+            撤销本次添加 ({{ lastAdded.ids.length }})
           </a-button>
           <a-button v-if="channelProtocol && channelProtocol.includes('modbus')" type="outline" status="success" size="small" @click="openImportDialog">
             <template #icon><IconUpload /></template>
@@ -83,6 +87,10 @@
         <a-button type="outline" status="success" size="small" @click="goCreateVirtualShadow">
           <template #icon><IconThunderbolt /></template>
           拼虚拟设备 ({{ selection.selectedIds.length }})
+        </a-button>
+        <a-button v-if="isModbusChannel" type="outline" size="small" @click="batchEditVisible = true">
+          <template #icon><IconEdit /></template>
+          批量编辑 ({{ selection.selectedIds.length }})
         </a-button>
         <a-button status="danger" type="outline" size="small" @click="confirmBatchDelete">
           <template #icon><IconDelete /></template>
@@ -836,87 +844,24 @@
     />
 
 
-    <a-modal
-      v-model:visible="registerBlockDialog.visible"
-      title="批量创建寄存器区块"
-      :width="760"
-      modal-class="channel-config-modal channel-config-modal--batch"
-      :ok-loading="registerBlockDialog.loading"
-      ok-text="生成点位"
-      @ok="submitRegisterBlock"
-      @cancel="registerBlockDialog.visible = false"
-    >
-      <p class="modal-intro modal-intro--compact">
-        按地址区间批量生成 Modbus 点位。合并模式下保留同 ID 现有点位配置。
-      </p>
-      <a-form layout="vertical" class="channel-config-form batch-modbus-form form-controls-md">
-        <div class="batch-form-fields">
-          <div class="form-field">
-            <div class="field-label">地址区间</div>
-            <div class="batch-range-control">
-              <a-input-number
-                v-model="registerBlockDialog.start"
-                :min="0"
-                :max="65535"
-                placeholder="0"
-              />
-              <span class="batch-range-sep">至</span>
-              <a-input-number
-                v-model="registerBlockDialog.end"
-                :min="0"
-                :max="65535"
-                placeholder="199"
-              />
-            </div>
-          </div>
+    <!-- 批量添加点位（Modbus Poll 式多区段） -->
+    <ModbusBatchAddDialog
+      v-model:visible="batchAddVisible"
+      :channel-id="channelId"
+      :device-id="deviceId"
+      :existing-points="points"
+      :device-info="deviceInfo"
+      @added="onBatchAdded"
+    />
 
-          <div class="batch-form-row">
-            <div class="form-field">
-              <div class="field-label">寄存器类型</div>
-              <a-select
-                v-model="registerBlockDialog.register_type"
-                :options="registerBlockRegisterTypes"
-                @change="onRegisterBlockTypeChange"
-              />
-            </div>
-            <div class="form-field">
-              <div class="field-label">数据类型</div>
-              <a-select
-                v-model="registerBlockDialog.datatype"
-                :options="registerBlockDatatypeOptions"
-                placeholder="选择数据类型"
-              />
-            </div>
-          </div>
-
-          <div class="form-field">
-            <div class="field-label">读写</div>
-            <a-select
-              v-model="registerBlockDialog.readwrite"
-              :options="registerBlockReadWriteOptions"
-            />
-          </div>
-
-          <div class="form-field">
-            <div class="field-label">生成模式</div>
-            <a-radio-group v-model="registerBlockDialog.mode" direction="vertical" class="register-block-mode">
-              <a-radio value="merge">合并（保留现有点）</a-radio>
-              <a-radio value="replace">替换（仅保留新区间）</a-radio>
-            </a-radio-group>
-          </div>
-
-          <div class="batch-preview-block">
-            <div class="field-label batch-preview-block__label">创建预览</div>
-            <div class="batch-preview-stats batch-preview-stats--single">
-              <div class="batch-preview-stat batch-preview-stat--accent">
-                <span class="batch-preview-stat__value">{{ registerBlockCount }}</span>
-                <span class="batch-preview-stat__label">点位</span>
-              </div>
-            </div>
-          </div>
-        </div>
-      </a-form>
-    </a-modal>
+    <!-- 批量编辑（选中点位，仅覆盖开启字段；以 deviceInfo 完整配置为基线避免字段丢失） -->
+    <ModbusBatchEditDialog
+      v-model:visible="batchEditVisible"
+      :channel-id="channelId"
+      :device-id="deviceId"
+      :points="selectedFullPoints"
+      @saved="fetchPoints({ force: true })"
+    />
 
     <!-- 导入点位（表格）Dialog -->
     <a-modal
@@ -1354,9 +1299,9 @@ import {
   IconArrowLeft, IconSearch, IconPlus, IconDelete, IconRefresh,
   IconEdit, IconFile, IconBug, IconCheckCircle, IconClockCircle,
   IconCloseCircle, IconScan, IconCopy, IconClose, IconThunderbolt,
-  IconTag, IconFolder, IconSend, IconQuestionCircle, IconUpload, IconCode,
+  IconTag, IconFolder, IconSend, IconQuestionCircle, IconUpload, IconCode, IconUndo,
 } from '@arco-design/web-vue/es/icon'
-import { Message } from '@arco-design/web-vue'
+import { Message, Modal } from '@arco-design/web-vue'
 import HelpDrawer from '../components/HelpDrawer.vue'
 import ParseCalculator from '../components/ParseCalculator.vue'
 import OpcuaScanner from '../components/OpcuaScanner.vue'
@@ -1366,6 +1311,8 @@ import { enrichModbusPoint } from '@/utils/modbusRegisterGroups'
 import { formatPresets, inferPresetId, presetIdToFormat } from '@/utils/formatPresets'
 import { formatProtocolTag } from '@/utils/protocolLabel'
 import ModbusPointConfig from '../components/point-config/ModbusPointConfig.vue'
+import ModbusBatchAddDialog from '../components/point-config/ModbusBatchAddDialog.vue'
+import ModbusBatchEditDialog from '../components/point-config/ModbusBatchEditDialog.vue'
 import OpcuaPointConfig from '../components/point-config/OpcuaPointConfig.vue'
 import BacnetPointConfig from '../components/point-config/BacnetPointConfig.vue'
 
@@ -1917,13 +1864,15 @@ const filteredPointTemplates = computed(() => {
     })
 })
 
+// 选项字段必须用 value（Arco a-select 契约）；表达式需兼容后端整数求值器
+// （dataformat tokenize 仅支持 v/整数/+ - * / & | ^ << >> 括号，不支持小数、比较符、函数）
 const formulaTemplates = [
-    { label: '线性缩放: v * 0.1', expr: 'v * 0.1' },
-    { label: '线性缩放: v / 10', expr: 'v / 10' },
-    { label: '温度转换: 摄氏转华氏 (v * 1.8 + 32)', expr: 'v * 1.8 + 32' },
-    { label: '位运算: 取第0位 (bit0)', expr: 'bitand(v,1) != 0' },
-    { label: '位运算: 右移2位 (v >> 2)', expr: 'v >> 2' },
-    { label: '高低字交换: 16位 (v >> 8 | (v & 0xFF) << 8)', expr: '(v >> 8) | ((v & 255) << 8)' }
+    { label: '线性缩放: v / 10', value: 'v / 10' },
+    { label: '线性缩放: v * 100', value: 'v * 100' },
+    { label: '温度转换: 摄氏转华氏 (v * 18 / 10 + 32)', value: 'v * 18 / 10 + 32' },
+    { label: '位运算: 取第0位 (v & 1)', value: 'v & 1' },
+    { label: '位运算: 右移2位 (v >> 2)', value: 'v >> 2' },
+    { label: '高低字节交换: 16位 (v >> 8 | (v & 255) << 8)', value: '(v >> 8) | ((v & 255) << 8)' }
 ]
 
 const formulaErrors = reactive({
@@ -1942,9 +1891,9 @@ const helpSections = [
         title: '协议解码示例',
         items: [
             {
-                title: 'Modbus 电压值 (寄存器值 * 0.1)',
-                desc: '寄存器保存的为整数 0.1V 步进的电压值，例如 2301 表示 230.1V，可通过读公式 v * 0.1 得到工程值。',
-                snippet: '读公式: v * 0.1'
+                title: 'Modbus 电压值 (寄存器值 / 10)',
+                desc: '寄存器保存的为整数 0.1V 步进的电压值，例如 2301 表示 230.1V，可通过读公式 v / 10 得到整数近似值（后端公式引擎仅支持整数运算）。',
+                snippet: '读公式: v / 10'
             },
             {
                 title: 'BACnet 多状态量 (右移去掉状态位)',
@@ -1959,29 +1908,29 @@ const helpSections = [
         items: [
             {
                 title: '基本运算符',
-                desc: '支持 +, -, *, /, %, 括号 ()，以及按位运算符 & | ^ << >>。变量名统一为 v。',
-                snippet: '示例: (v - 4) * 0.5'
+                desc: '支持 +, -, *, /（整数除法）, 括号 ()，以及按位运算符 & | ^ << >>。变量名统一为 v。仅支持整数运算，不支持小数、比较符、三元表达式。',
+                snippet: '示例: (v - 4) * 10'
             },
             {
-                title: '比较与三元运算',
-                desc: '支持 >, >=, <, <=, ==, != 以及条件表达式 condition ? a : b，用于告警或状态映射。',
-                snippet: '示例: v > 0 ? 1 : 0'
+                title: '位运算提取标志位',
+                desc: '使用 & 按位与提取特定位，使用 >> 右移提取字段，使用 | 按位或组合标志。',
+                snippet: '示例: v & 1  // 取第0位'
             }
         ]
     },
     {
         id: 'functions',
-        title: '常用函数库',
+        title: '常用模式',
         items: [
             {
-                title: 'bitand / bitor / bitxor',
-                desc: '位与 / 位或 / 位异或，用于从状态字中提取和组合标志位。',
-                snippet: '示例: bitand(v, 4) != 0'
+                title: '线性缩放',
+                desc: '整数除法实现缩放，注意截断误差。',
+                snippet: 'v / 10  // 缩放 0.1 倍（整数近似）'
             },
             {
-                title: 'bitnot / bitshl / bitshr',
-                desc: '按位取反、左移、右移，对寄存器位进行操作。',
-                snippet: '示例: bitshr(v, 1)'
+                title: '高低字节交换',
+                desc: '16位寄存器字节序转换。',
+                snippet: '(v >> 8) | ((v & 255) << 8)'
             }
         ]
     },
@@ -1991,12 +1940,12 @@ const helpSections = [
         items: [
             {
                 title: '读公式与写公式如何配对',
-                desc: '通常读公式是从寄存器值到工程值，写公式则是工程值到寄存器值，例如读: v * 0.1，对应写: v / 0.1。',
-                snippet: '读: v * 0.1\n写: v / 0.1'
+                desc: '通常读公式是从寄存器值到工程值，写公式则是工程值到寄存器值。注意后端仅支持整数运算，小数需转为整数除法。',
+                snippet: '读: v / 10\n写: v * 10'
             },
             {
                 title: '公式与缩放比例如何选择',
-                desc: '建议优先使用公式描述复杂逻辑，Scale/Offset 只做简单线性换算，避免同一含义重复配置。',
+                desc: '建议优先使用公式描述复杂逻辑，Scale/Offset 只做简单线性换算（支持小数），避免同一含义重复配置。',
                 snippet: ''
             }
         ]
@@ -2209,6 +2158,8 @@ const applyTemplate = (tpl) => {
     pointDialog.form.readwrite = tpl.readwrite || 'R'
     pointDialog.form.read_formula = tpl.readFormula || ''
     pointDialog.form.write_formula = tpl.writeFormula || ''
+    pointDialog.form.read_formula_template = matchFormulaTemplate(pointDialog.form.read_formula)
+    pointDialog.form.write_formula_template = matchFormulaTemplate(pointDialog.form.write_formula)
     pointDialog.byteLength = tpl.byteLength || pointDialog.byteLength
     pointDialog.wordOrderOption = tpl.wordOrder || pointDialog.wordOrderOption
     pointDialog.parseType = tpl.parseType || pointDialog.parseType
@@ -2277,21 +2228,36 @@ const validateFormula = (type) => {
     formulaErrors[target] = ''
 }
 
-const onSelectFormulaTemplate = (type) => {
-    if (type === 'read') {
-        const tpl = formulaTemplates.find(t => t.expr === pointDialog.form.read_formula_template)
-        if (tpl) {
-            pointDialog.form.read_formula = tpl.expr
-            validateFormula('read')
-        }
-    } else {
-        const tpl = formulaTemplates.find(t => t.expr === pointDialog.form.write_formula_template)
-        if (tpl) {
-            pointDialog.form.write_formula = tpl.expr
-            validateFormula('write')
-        }
-    }
+// 按公式表达式反查模板（用于双向联动与编辑回显）
+const matchFormulaTemplate = (expr) => {
+    if (!expr) return null
+    const tpl = formulaTemplates.find(t => t.value === expr)
+    return tpl ? tpl.value : null
 }
+
+const onSelectFormulaTemplate = (type) => {
+    const tplKey = type === 'read' ? 'read_formula_template' : 'write_formula_template'
+    const formulaKey = type === 'read' ? 'read_formula' : 'write_formula'
+    const expr = pointDialog.form[tplKey]
+    if (!expr) return
+    pointDialog.form[formulaKey] = expr
+    validateFormula(type)
+}
+
+// 公式输入 → 模板下拉反向回显
+watch(
+    () => pointDialog.form.read_formula,
+    (expr) => {
+        pointDialog.form.read_formula_template = matchFormulaTemplate(expr)
+    }
+)
+
+watch(
+    () => pointDialog.form.write_formula,
+    (expr) => {
+        pointDialog.form.write_formula_template = matchFormulaTemplate(expr)
+    }
+)
 
 const registerTypes = [
     { label: 'COIL (输出线圈)', value: 'coil' },
@@ -2580,85 +2546,48 @@ const registerBlockFunctionCodeMap = {
     holding: 3,
 }
 
-const registerBlockDatatypeOptions = [
-    { label: 'int16', value: 'int16' },
-    { label: 'uint16', value: 'uint16' },
-    { label: 'int32', value: 'int32' },
-    { label: 'float32', value: 'float32' },
-    { label: 'bool', value: 'bool' },
-]
+// ===== 批量添加点位（Modbus Poll 式多区段）+ 一次性撤销 =====
+const batchAddVisible = ref(false)
+const batchEditVisible = ref(false)
+const lastAdded = reactive({ ids: [] })
 
-const registerBlockReadWriteOptions = [
-    { label: '只读 (R)', value: 'R' },
-    { label: '读写 (RW)', value: 'RW' },
-]
-
-const registerBlockDialog = reactive({
-    visible: false,
-    loading: false,
-    start: 0,
-    end: 199,
-    datatype: 'int16',
-    readwrite: 'R',
-    register_type: 'holding',
-    function_code: 3,
-    mode: 'merge'
+// 批量编辑基线：优先取 deviceInfo.points 完整配置（含 threshold 等列表接口缺失字段），
+// 避免整点替换导致未展示字段丢失
+const selectedFullPoints = computed(() => {
+    const ids = selection.selectedIds
+    if (!ids.length) return []
+    const fullList = deviceInfo.value?.points || []
+    const byId = new Map(fullList.map(p => [p.id, p]))
+    return ids
+        .map(id => byId.get(id) || points.value.find(p => p.id === id))
+        .filter(Boolean)
 })
 
-const registerBlockCount = computed(() => {
-    const start = Number(registerBlockDialog.start) || 0
-    const end = Number(registerBlockDialog.end) || 0
-    if (end < start) return 0
-    return end - start + 1
-})
-
-const openRegisterBlockDialog = () => {
-    registerBlockDialog.start = 0
-    registerBlockDialog.end = 199
-    registerBlockDialog.datatype = 'int16'
-    registerBlockDialog.readwrite = 'R'
-    registerBlockDialog.register_type = 'holding'
-    registerBlockDialog.function_code = 3
-    registerBlockDialog.mode = 'merge'
-    registerBlockDialog.visible = true
+const onBatchAdded = async ({ ids }) => {
+    // 记录本批 ID 供一次性撤销；刷新列表
+    lastAdded.ids = ids || []
+    await fetchPoints({ force: true })
 }
 
-const onRegisterBlockTypeChange = (type) => {
-    registerBlockDialog.function_code = registerBlockFunctionCodeMap[type] || 3
-    if (type === 'coil' || type === 'discrete') {
-        registerBlockDialog.datatype = 'bool'
-        registerBlockDialog.readwrite = type === 'coil' ? 'RW' : 'R'
-    } else if (registerBlockDialog.datatype === 'bool') {
-        registerBlockDialog.datatype = 'int16'
-    }
-}
-
-const submitRegisterBlock = async () => {
-    registerBlockDialog.loading = true
-    try {
-        const start = Number(registerBlockDialog.start) || 0
-        const end = Number(registerBlockDialog.end) || 0
-        const res = await request.post(
-            channelDeviceApiPath(channelId.value, deviceId.value, 'points', 'generate-registers'),
-            {
-                start: Math.min(start, end),
-                end: Math.max(start, end),
-                datatype: registerBlockDialog.datatype,
-                readwrite: registerBlockDialog.readwrite,
-                register_type: registerBlockDialog.register_type,
-                function_code: registerBlockDialog.function_code,
-                mode: registerBlockDialog.mode
+const undoLastBatch = () => {
+    const ids = [...lastAdded.ids]
+    if (!ids.length) return
+    Modal.confirm({
+        title: '撤销本次批量添加',
+        content: `将删除最近批量添加的 ${ids.length} 个点位，确认继续？`,
+        okText: '撤销',
+        cancelText: '取消',
+        onOk: async () => {
+            try {
+                await request.delete(channelDeviceApiPath(channelId.value, deviceId.value, 'points'), { data: ids })
+                showMessage(`已撤销 ${ids.length} 个点位`, 'success')
+                lastAdded.ids = []
+                await fetchPoints({ force: true })
+            } catch (e) {
+                showMessage('撤销失败: ' + (e.message || e), 'error')
             }
-        )
-        Message.success(`已生成 ${res.points_count || registerBlockCount.value} 个点位`)
-        registerBlockDialog.visible = false
-        await fetchPoints({ force: true })
-    } catch (e) {
-        Message.error('批量创建失败: ' + (e.message || e))
-        throw e
-    } finally {
-        registerBlockDialog.loading = false
-    }
+        }
+    })
 }
 
 // ===== 导入点位（表格）：格式预设驱动解析类型，逐行走单点创建接口 =====
@@ -2942,8 +2871,8 @@ const openAddDialog = () => {
 	if (channelProtocol.value.startsWith('modbus')) {
 		// Get start_address from device config
 		const startAddress = deviceInfo.value?.config?.start_address || deviceInfo.value?.config?.address_base || 0
-		// Set default address based on start_address
-		pointDialog.form.address = startAddress.toString()
+		// 存储的是 PDU 偏移，默认 0；界面显示索引 = 基准地址 + 0
+		pointDialog.form.address = '0'
 		// Set register index based on start_address
 		pointDialog.registerIndex = startAddress
 	} else if (channelProtocol.value === 'bacnet-ip') {
@@ -3100,10 +3029,13 @@ const submitPoint = async () => {
         pointDialog.form.word_order = wordOrderToBackend(pointDialog.wordOrderOption)
         pointDialog.form.parse_type = pointDialog.parseType
         
-        // 添加寄存器类型和功能码
-        pointDialog.form.register_type = pointDialog.registerType
-        if (pointDialog.functionCode && pointDialog.functionCode !== 0) {
-            pointDialog.form.function_code = pointDialog.functionCode
+        // 寄存器类型/功能码以 ModbusPointConfig 回填值为准，仅缺失时用父级状态兜底，
+        // 避免线圈点位被无条件覆盖成保持寄存器
+        if (!pointDialog.form.register_type) {
+            pointDialog.form.register_type = pointDialog.registerType || 'holding'
+        }
+        if (!pointDialog.form.function_code) {
+            pointDialog.form.function_code = pointDialog.functionCode || 3
         }
         
         if (pointDialog.isEdit) {

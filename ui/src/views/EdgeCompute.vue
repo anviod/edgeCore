@@ -186,7 +186,7 @@
                   :disabled="logs.length === 0"
                 >
                   <template #icon><IconDownload /></template>
-                  导出 CSV
+                  导出 Excel
                 </a-button>
               </a-space>
             </div>
@@ -968,6 +968,7 @@ import request from '@/utils/request'
 import { showMessage } from '@/composables/useGlobalState'
 import { useEdgeStatePolling } from '@/composables/useEdgeStatePolling'
 import { base64ToUint8Array, uint8ArrayToHex, detectFileType, downloadBytes } from '@/utils/decode'
+import { exportXLSX } from '@/utils/xlsx'
 import EdgeComputeMetrics from './EdgeComputeMetrics.vue'
 
 // Expression Helper
@@ -1488,30 +1489,12 @@ const clearEdgeLogs = async () => {
 
 const exportLogs = async () => {
     if (!logs.value || logs.value.length === 0) return
-
     const headers = ['Time', 'Rule ID', 'Rule Name', 'Error Type', 'Error Message']
-    const csvContent = [
-        headers.join(','),
-        ...logs.value.map(log => [
-            log.minute,
-            log.rule_id,
-            log.rule_name,
-            log.error_type,
-            `"${(log.error_message || '').replace(/"/g, '""')}"`
-        ].join(','))
-    ].join('\n')
-
-    const blob = new Blob([csvContent], { type: 'text/csv;charset=utf-8;' })
-    const link = document.createElement('a')
-    if (link.download !== undefined) {
-        const url = URL.createObjectURL(blob)
-        link.setAttribute('href', url)
-        link.setAttribute('download', `edge_logs_${new Date().toISOString().slice(0,19).replace(/[:T]/g, '-')}.csv`)
-        link.style.visibility = 'hidden'
-        document.body.appendChild(link)
-        link.click()
-        document.body.removeChild(link)
-    }
+    const rows = logs.value.map(log => [
+        log.minute, log.rule_id, log.rule_name, log.error_type, log.error_message || ''
+    ])
+    const filename = `edge_logs_${new Date().toISOString().slice(0,19).replace(/[:T]/g, '-')}`
+    exportXLSX(filename, 'Logs', headers, rows, [14, 16, 28, 12, 48])
 }
 
 const viewWindowData = async (ruleId, ruleName) => {

@@ -31,3 +31,6 @@ vendor/
 dist-build/
 *.zip
 gosec.sarif
+.trae-html-share-packages/
+docs/_build.py
+docs/UI设计规范_*.md

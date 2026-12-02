@@ -4,7 +4,7 @@
       <div>
         <h2 class="page-title">系统日志</h2>
 
-        <p class="page-subtitle">WebSocket 实时日志流 · 支持分类/通道/设备筛选与 CSV 导出</p>
+        <p class="page-subtitle">WebSocket 实时日志流 · 支持分类/通道/设备筛选与 Excel 导出</p>
       </div>
     </div>
 
@@ -131,7 +131,7 @@
 
               <a-button type="primary" size="small" @click="downloadLogs">
                 <template #icon><icon-download /></template>
-                导出 CSV
+                导出 Excel
               </a-button>
             </div>
           </div>
@@ -304,6 +304,7 @@ import { IconDelete, IconDownload, IconFile, IconLoading, IconPlayArrow, IconPau
 import LogDetailModal from '@/components/log-viewer/LogDetailModal.vue'
 
 import { useLogViewerFilters } from '@/composables/useLogViewerFilters'
+import { exportXLSX } from '@/utils/xlsx'
 
 import {
 
@@ -588,47 +589,18 @@ const clearLogs = () => {
 
 
 const downloadLogs = () => {
-
     const headers = ['Timestamp', 'Level', 'Category', 'Channel', 'Device', 'Message', 'Details']
-
-    const rows = filteredLogs.value.map(log => {
-
-        const ts = log.ts ? new Date(log.ts).toLocaleString() : ''
-
-        const level = (log.level || 'INFO').toUpperCase()
-
-        const category = LOG_CATEGORY_LABELS[getLogCategory(log)] || getLogCategory(log)
-
-        const channel = formatLogScopeLabel(log, channelNameMap.value, deviceNameMap.value).split(' / ')[0] || ''
-
-        const device = formatLogScopeLabel(log, channelNameMap.value, deviceNameMap.value).split(' / ')[1] || ''
-
-        const msg = (log.msg || '').replace(/"/g, '""')
-
-        const details = JSON.stringify(getLogExtraFields(log)).replace(/"/g, '""')
-
-        return `"${ts}","${level}","${category}","${channel}","${device}","${msg}","${details}"`
-
-    })
-
-
-
-    const bom = '\uFEFF'
-
-    const csvContent = bom + [headers.join(','), ...rows].join('\n')
-
-    const blob = new Blob([csvContent], { type: 'text/csv;charset=utf-8;' })
-
-    const link = document.createElement('a')
-
-    link.href = URL.createObjectURL(blob)
-
-    link.download = `edge_logs_${new Date().toISOString().slice(0, 19).replace(/[:T]/g, '-')}.csv`
-
-    link.click()
-
-    URL.revokeObjectURL(link.href)
-
+    const rows = filteredLogs.value.map(log => [
+        log.ts ? new Date(log.ts).toLocaleString() : '',
+        (log.level || 'INFO').toUpperCase(),
+        LOG_CATEGORY_LABELS[getLogCategory(log)] || getLogCategory(log),
+        (formatLogScopeLabel(log, channelNameMap.value, deviceNameMap.value).split(' / ')[0] || ''),
+        (formatLogScopeLabel(log, channelNameMap.value, deviceNameMap.value).split(' / ')[1] || ''),
+        (log.msg || ''),
+        JSON.stringify(getLogExtraFields(log))
+    ])
+    const filename = `edge_logs_${new Date().toISOString().slice(0, 19).replace(/[:T]/g, '-')}`
+    exportXLSX(filename, 'Logs', headers, rows, [20, 10, 14, 16, 16, 36, 28])
 }
 
 

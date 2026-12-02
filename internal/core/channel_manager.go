@@ -2757,6 +2757,83 @@ func (cm *ChannelManager) UpdatePoint(channelID, deviceID string, point *model.P
 	return false, nil
 }
 
+// UpdatePoints 批量更新设备点位。全有或全无：任一校验失败整体不落盘；
+// 全部通过后单次替换 + 单次落盘，必要时仅重启一次南向设备。
+func (cm *ChannelManager) UpdatePoints(channelID, deviceID string, points []model.Point) (deviceRestarted bool, err error) {
+	cm.mu.Lock()
+	defer cm.mu.Unlock()
+
+	ch, ok := cm.channels[channelID]
+	if !ok {
+		return false, fmt.Errorf("channel not found")
+	}
+
+	idx := -1
+	for i, d := range ch.Devices {
+		if d.ID == deviceID {
+			idx = i
+			break
+		}
+	}
+	if idx == -1 {
+		return false, fmt.Errorf("device not found")
+	}
+
+	dev := &ch.Devices[idx]
+
+	// 建 id → index 映射，O(N) 查找
+	idIndex := make(map[string]int, len(dev.Points))
+	for i, p := range dev.Points {
+		idIndex[p.ID] = i
+	}
+
+	// 预校验：存在性 + 协议校验
+	indices := make([]int, 0, len(points))
+	for i := range points {
+		if points[i].ID == "" {
+			return false, fmt.Errorf("point[%d] missing id", i)
+		}
+		ptIdx, exists := idIndex[points[i].ID]
+		if !exists {
+			return false, fmt.Errorf("point %s not found", points[i].ID)
+		}
+		indices = append(indices, ptIdx)
+		if err := cm.validatePoint(ch, &points[i]); err != nil {
+			return false, err
+		}
+	}
+
+	// 应用更新，记录是否需要重启
+	needsRestart := false
+	for i, ptIdx := range indices {
+		before := dev.Points[ptIdx]
+		after := points[i]
+		after.DeviceID = before.DeviceID
+		dev.Points[ptIdx] = after
+		if !needsRestart && pointUpdateRequiresDeviceRestart(before, after) {
+			needsRestart = true
+		}
+	}
+
+	if needsRestart {
+		if err := cm.restartDeviceLocked(ch, idx); err != nil {
+			return true, err
+		}
+		return true, nil
+	}
+
+	if err := cm.saveChannels(); err != nil {
+		return false, err
+	}
+	zap.L().Info("Batch point metadata updated, syncing northbound OPC UA only",
+		zap.String("channel", channelID),
+		zap.String("device", deviceID),
+		zap.Int("count", len(points)),
+	)
+	cm.notifyTopologyChange()
+	return false, nil
+}
+
 // RemovePoint 删除设备点位
 func (cm *ChannelManager) RemovePoint(channelID, deviceID, pointID string) error {
 	cm.mu.Lock()

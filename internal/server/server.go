@@ -1,9 +1,7 @@
 package server
 
 import (
-	"bytes"
 	"context"
-	"encoding/csv"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -40,6 +38,7 @@ import (
 	"github.com/shirou/gopsutil/v4/cpu"
 	"github.com/shirou/gopsutil/v4/disk"
 	"github.com/shirou/gopsutil/v4/mem"
+	"github.com/xuri/excelize/v2"
 	"go.uber.org/zap"
 )
 
@@ -412,25 +411,34 @@ func (s *Server) exportEdgeComputeLogsToCSV(c *fiber.Ctx) error {
 		return c.Status(500).SendString(err.Error())
 	}
 
-	b := &bytes.Buffer{}
-	w := csv.NewWriter(b)
-	// Write Header
-	w.Write([]string{"RuleID", "RuleName", "Minute", "ErrorType", "ErrorMessage"})
+	f := excelize.NewFile()
+	f.SetSheetName("Sheet1", "Logs")
+	headers := []string{"RuleID", "RuleName", "Minute", "ErrorType", "ErrorMessage"}
+	_ = f.SetSheetRow("Logs", "A1", &headers)
+	bold, _ := f.NewStyle(&excelize.Style{Font: &excelize.Font{Bold: true}, Fill: excelize.Fill{Type: "pattern", Pattern: 1, Color: []string{"#EEF2FF"}}})
+	_ = f.SetCellStyle("Logs", "A1", "E1", bold)
 
-	for _, log := range logs {
-		w.Write([]string{
-			log.RuleID,
-			log.RuleName,
-			log.Minute,
-			log.ErrorType,
-			log.ErrorMessage,
-		})
+	for i, log := range logs {
+		row := []any{log.RuleID, log.RuleName, log.Minute, log.ErrorType, log.ErrorMessage}
+		cell, _ := excelize.CoordinatesToCellName(1, i+2)
+		_ = f.SetSheetRow("Logs", cell, &row)
 	}
-	w.Flush()
+	for i := range headers {
+		col, _ := excelize.ColumnNumberToName(i + 1)
+		w := 18.0
+		if i == 4 { w = 48 } // ErrorMessage 加宽
+		_ = f.SetColWidth("Logs", col, col, w)
+	}
 
-	c.Set("Content-Type", "text/csv")
-	c.Set("Content-Disposition", fmt.Sprintf("attachment; filename=edge_logs_%s.csv", time.Now().Format("20060102150405")))
-	return c.Send(b.Bytes())
+	buf, err := f.WriteToBuffer()
+	f.Close()
+	if err != nil {
+		return c.Status(500).SendString(err.Error())
+	}
+
+	c.Set("Content-Type", "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")
+	c.Set("Content-Disposition", fmt.Sprintf("attachment; filename=edge_logs_%s.xlsx", time.Now().Format("20060102150405")))
+	return c.Send(buf.Bytes())
 }
 
 func (s *Server) setupRoutes() {
@@ -557,16 +565,23 @@ func (s *Server) setupRoutes() {
 	api.Post("/channels/:channelId/devices", s.addDevice) // 新增设备 (支持单个或批量)
 	api.Post("/channels/:channelId/devices/batch-modbus", s.batchCreateModbusSlaves)
 	api.Delete("/channels/:channelId/devices", s.removeDevices) // 批量删除设备
+	api.Get("/channels/:channelId/devices/export", s.exportChannelDevices)
+	api.Post("/channels/:channelId/devices/import-preview", s.previewChannelImport)
+	api.Post("/channels/:channelId/devices/import", s.importChannelDevices)
 
 	// 第三级：获取设备详情
 	api.Get("/channels/:channelId/devices/:deviceId", s.getDevice)
 	api.Put("/channels/:channelId/devices/:deviceId", s.updateDevice)             // 更新设备
 	api.Delete("/channels/:channelId/devices/:deviceId", s.removeDevice)          // 删除设备
 	api.Get("/channels/:channelId/devices/:deviceId/metrics", s.getDeviceMetrics) // 设备监控指标
+	api.Get("/channels/:channelId/devices/:deviceId/export", s.exportDeviceConfig)
+	api.Post("/channels/:channelId/devices/:deviceId/import-preview", s.previewDeviceImport)
+	api.Post("/channels/:channelId/devices/:deviceId/import", s.importDeviceConfig)
 
 	// 第三级：获取设备的点位数据
 	api.Get("/channels/:channelId/devices/:deviceId/points", s.getDevicePoints)
 	api.Post("/channels/:channelId/devices/:deviceId/points", s.addPoint)
+	api.Post("/channels/:channelId/devices/:deviceId/points/batch-update", s.updatePointsBatch)
 	api.Put("/channels/:channelId/devices/:deviceId/points/:pointId", s.updatePoint)
 	api.Delete("/channels/:channelId/devices/:deviceId/points/:pointId", s.removePoint)
 	api.Delete("/channels/:channelId/devices/:deviceId/points", s.removePoints)
@@ -1447,6 +1462,30 @@ func (s *Server) updatePoint(c *fiber.Ctx) error {
 		"device_restarted":  deviceRestarted,
 		"northbound_sync":   true,
 		"northbound_target": "opcua",
+	})
+}
+
+// updatePointsBatch 批量更新点位（全有或全无，单次重启）
+func (s *Server) updatePointsBatch(c *fiber.Ctx) error {
+	channelId := c.Params("channelId")
+	deviceId := c.Params("deviceId")
+
+	var points []model.Point
+	if err := c.BodyParser(&points); err != nil {
+		return c.Status(400).JSON(fiber.Map{"error": err.Error()})
+	}
+	if len(points) == 0 {
+		return c.Status(400).JSON(fiber.Map{"error": "empty points"})
+	}
+
+	deviceRestarted, err := s.cm.UpdatePoints(channelId, deviceId, points)
+	if err != nil {
+		return c.Status(500).JSON(fiber.Map{"error": err.Error()})
+	}
+	return c.JSON(fiber.Map{
+		"updated":          len(points),
+		"device_restarted": deviceRestarted,
+		"northbound_sync":  true,
 	})
 }
 
