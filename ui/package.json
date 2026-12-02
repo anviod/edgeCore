@@ -30,6 +30,14 @@
     "vite": "^7.3.7",
     "vitest": "^5.0.5"
   },
+  "optionalDependencies": {
+    "@rollup/rollup-darwin-arm64": "4.67.4",
+    "@rollup/rollup-darwin-x64": "4.67.4",
+    "@rollup/rollup-linux-arm64-gnu": "4.67.4",
+    "@rollup/rollup-linux-x64-gnu": "4.67.4",
+    "@rollup/rollup-linux-x64-musl": "4.67.4",
+    "@rollup/rollup-win32-x64-msvc": "4.67.4"
+  },
   "overrides": {
     "follow-redirects": "^1.16.2",
     "js-yaml": "^4.3.2",
