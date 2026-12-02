@@ -37,10 +37,8 @@ jobs:
         with:
           node-version: '20'
 
-      - name: Install UI dependencies
-        run: npm ci --prefix ui
-
       # 基于 .goreleaser.yml 构建二进制、归档、deb/rpm 包与校验和，并自动创建 GitHub Release
+      # goreleaser 自己的 before hook 会执行 npm ci + npm run build
       - name: Run GoReleaser
         uses: goreleaser/goreleaser-action@v7
         with:
