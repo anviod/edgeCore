@@ -310,7 +310,7 @@ func startOpcuaTestServer(t *testing.T, opts opcuaServerOptions) opcuaFixture {
 		false,
 		nil,
 	)
-	if err := nm.AddNode(varTag); err != nil {
+	if err := nm.AddNodes(varTag); err != nil {
 		t.Fatalf("add test variable: %v", err)
 	}
 

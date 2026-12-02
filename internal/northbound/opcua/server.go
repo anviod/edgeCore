@@ -616,7 +616,7 @@ func (s *Server) rebuildAddressSpaceInPlaceLocked() error {
 	nsIndex := s.srv.NamespaceManager().Add(nsURI)
 	gatewayID := ua.ParseNodeID(fmt.Sprintf("ns=%d;s=G", nsIndex))
 	if node, ok := s.srv.NamespaceManager().FindNode(gatewayID); ok {
-		if err := s.srv.NamespaceManager().DeleteNode(node, true); err != nil {
+		if err := s.srv.NamespaceManager().DeleteNodes(node.NodeID()); err != nil {
 			zap.L().Warn("OPC UA delete gateway tree before rebuild",
 				zap.Error(err),
 				zap.String("component", "opcua-server"),
@@ -713,8 +713,7 @@ func (s *Server) buildAddressSpace() error {
 			},
 			0,
 		)
-		if err := s.srv.NamespaceManager().AddNode(node); err != nil {
-			zap.L().Error("Failed to add OPC UA Object Node", zap.String("node_id", fmt.Sprintf("%v", nodeID)), zap.Error(err))
+		if err := s.srv.NamespaceManager().AddNodes(node); err != nil {
 		}
 		return nodeID
 	}
@@ -745,8 +744,7 @@ func (s *Server) buildAddressSpace() error {
 			nil, // Historian
 		)
 
-		if err := s.srv.NamespaceManager().AddNode(v); err != nil {
-			zap.L().Error("Failed to add OPC UA Variable Node", zap.String("node_id", fmt.Sprintf("%v", nodeID)), zap.Error(err))
+		if err := s.srv.NamespaceManager().AddNodes(v); err != nil {
 		}
 
 		if writeHandler != nil {
