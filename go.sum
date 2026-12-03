@@ -8,8 +8,8 @@ github.com/anviod/EtherCAT v1.0.3 h1:jN4ewAK10D1JowKMiO6DKCMsKGAsH2xWbd9kjEM5kzI
 github.com/anviod/EtherCAT v1.0.3/go.mod h1:RfpacLlMfodIwpd+SjPUSYzsFVgdICQzuUPh6AGSDIk=
 github.com/anviod/bacnet v0.0.10 h1:x29b+sWkFMcC2KZrLhp4gAToHk1fZYKPg2LyDP5TIcc=
 github.com/anviod/bacnet v0.0.10/go.mod h1:ChbiEAksw/uYDUJfi4IG0cJpmq8R9tBFMjplv5bkYoE=
-github.com/anviod/ethernet-ip v0.0.6 h1:aBLxJRcuNYCuxDhrTi4qfdxA8gp962EF67BYJrHHecw=
-github.com/anviod/ethernet-ip v0.0.6/go.mod h1:84KpamK+TrkOWPayrXlrGmMQhOW0fQttdMp76BH3VlU=
+github.com/anviod/ethernet-ip v0.0.8 h1:jnrOMdHflVUphuKieYv3QYhOx9J1EIP9AQlyUZwuERk=
+github.com/anviod/ethernet-ip v0.0.8/go.mod h1:0G8riI8Hg/WRVaZhfZbjbzmfSuTyWLXU3/CZ0IMd6OA=
 github.com/anviod/fins v0.0.0-20260623041119-337148808ff7 h1:6PodWUbmJyLOvPie8gpvCMeyNWoMDBZ0gTOkDknidac=
 github.com/anviod/fins v0.0.0-20260623041119-337148808ff7/go.mod h1:Kq7byL2EtwUKEJ3Wn19u8wv0A6px5Sue00l16XqD/SM=
 github.com/anviod/gos7 v0.0.3 h1:fPSDcyn9fGMuJiR/28OV7wa2lMXw4jpT52JrUi3G2jw=
