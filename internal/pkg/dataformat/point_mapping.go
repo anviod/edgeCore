@@ -211,7 +211,7 @@ func toInt64(v any) (int64, bool) {
 	case int64:
 		return t, true
 	case uint:
-		if t > math.MaxInt64 {
+		if uint64(t) > math.MaxInt64 {
 			return 0, false
 		}
 		return int64(t), true

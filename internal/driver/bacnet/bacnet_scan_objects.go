@@ -154,7 +154,7 @@ func (d *BACnetDriver) scanDeviceObjectsEx(client bacnetlib.Client, devID int, d
 		addr := datalink.IPPortToAddress(parsedIP, devPort)
 		dev = btypes.Device{
 			Addr:     *addr,
-			ID:       btypes.ObjectID{Type: btypes.DeviceType, Instance: btypes.ObjectInstance(devID & 0xFFFFFFFF)},
+			ID:       btypes.ObjectID{Type: btypes.DeviceType, Instance: btypes.ObjectInstance(uint32(devID))},
 			DeviceID: devID,
 			Ip:       devIP,
 			Port:     devPort,
@@ -503,7 +503,7 @@ func (d *BACnetDriver) scanObjectsViaPropList(client bacnetlib.Client, dev btype
 		Object: btypes.Object{
 			ID: btypes.ObjectID{
 				Type:     btypes.DeviceType,
-				Instance: btypes.ObjectInstance(devID & 0xFFFFFFFF),
+				Instance: btypes.ObjectInstance(uint32(devID)),
 			},
 			Properties: []btypes.Property{
 				{Type: btypes.PropObjectList, ArrayIndex: btypes.ArrayAll},

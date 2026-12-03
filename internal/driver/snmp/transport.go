@@ -117,7 +117,7 @@ func (t *SNMPTransport) GetBulk(baseOID string, community string, maxRepetitions
 	if !t.cfg.isV3() && community != "" {
 		t.client.Community = community
 	}
-	result, err := t.client.GetBulk([]string{baseOID}, 0, uint32(maxRepetitions&0xFFFFFFFF))
+	result, err := t.client.GetBulk([]string{baseOID}, 0, uint32(maxRepetitions))
 	if err != nil {
 		return nil, err
 	}
