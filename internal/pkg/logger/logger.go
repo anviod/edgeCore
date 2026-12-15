@@ -2,6 +2,7 @@ package logger
 
 import (
 	"compress/gzip"
+	"errors"
 	"io"
 	"os"
 	"path/filepath"
@@ -9,6 +10,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"go.uber.org/zap"
@@ -63,6 +65,9 @@ func (b *LogBroadcaster) Unsubscribe(ch chan []byte) {
 	}
 }
 
+// ErrWriterClosed is returned by Write once the writer has been closed.
+var ErrWriterClosed = errors.New("async rotate writer is closed")
+
 // AsyncRotateWriter implements io.Writer with async, batch, and drop capabilities
 type AsyncRotateWriter struct {
 	filename string
@@ -71,9 +76,18 @@ type AsyncRotateWriter struct {
 	ch      chan []byte
 	file    *os.File
 	size    int64
-	dropCnt uint64
+	dropCnt atomic.Uint64
 
 	closeCh chan struct{}
+	// done 在写协程排空队列并退出后关闭，Close 借此等待尾部日志落盘
+	done chan struct{}
+
+	// mu 保证 Write 与 Close 互斥：Close 拿到写锁后不会再接受新日志，
+	// 写协程此时看到的队列就是全部已接收日志
+	mu        sync.RWMutex
+	closed    bool
+	closeOnce sync.Once
+	closeErr  error
 }
 
 // NewAsyncRotateWriter creates a new AsyncRotateWriter
@@ -83,6 +97,7 @@ func NewAsyncRotateWriter(filename string, maxSizeMB int, buffer int) *AsyncRota
 		maxSize:  int64(maxSizeMB) * 1024 * 1024,
 		ch:       make(chan []byte, buffer),
 		closeCh:  make(chan struct{}),
+		done:     make(chan struct{}),
 	}
 
 	w.openFile()
@@ -225,14 +240,19 @@ func (w *AsyncRotateWriter) pruneOldArchives(maxKeep int) {
 
 // Write implements io.Writer (non-blocking, can drop)
 func (w *AsyncRotateWriter) Write(p []byte) (int, error) {
+	w.mu.RLock()
+	defer w.mu.RUnlock()
+
+	if w.closed {
+		return 0, ErrWriterClosed
+	}
+
 	select {
 	case w.ch <- append([]byte(nil), p...): // Copy to avoid race
 	default:
 		// Drop log if channel is full
-		w.dropCnt++
-		// Log drop warning occasionally
-		if w.dropCnt%1000 == 0 {
-			os.Stderr.WriteString("Log dropped: " + strconv.FormatUint(w.dropCnt, 10) + "\n")
+		if n := w.dropCnt.Add(1); n%1000 == 0 {
+			_, _ = os.Stderr.WriteString("Log dropped: " + strconv.FormatUint(n, 10) + "\n")
 		}
 	}
 	return len(p), nil
@@ -242,6 +262,7 @@ func (w *AsyncRotateWriter) Write(p []byte) (int, error) {
 func (w *AsyncRotateWriter) loop() {
 	ticker := time.NewTicker(1 * time.Second)
 	defer ticker.Stop()
+	defer close(w.done)
 
 	buffer := make([][]byte, 0, 100)
 
@@ -263,10 +284,19 @@ func (w *AsyncRotateWriter) loop() {
 			}
 
 		case <-w.closeCh:
-			if len(buffer) > 0 {
-				w.flush(buffer)
+			// Close 已停止接收新日志，这里把队列里已接收的日志全部写入后再退出，
+			// 否则尾部日志会随进程退出丢失
+			for {
+				select {
+				case p := <-w.ch:
+					buffer = append(buffer, p)
+				default:
+					if len(buffer) > 0 {
+						w.flush(buffer)
+					}
+					return
+				}
 			}
-			return
 		}
 	}
 }
@@ -285,18 +315,30 @@ func (w *AsyncRotateWriter) flush(buf [][]byte) {
 	}
 }
 
-// Close closes the writer
+// Close stops accepting new logs, drains the queue and the internal batch, waits
+// for the write goroutine to exit, and only then closes the file. It is safe to
+// call more than once: later calls return the first call's result.
 func (w *AsyncRotateWriter) Close() error {
-	close(w.closeCh)
-	if w.file != nil {
-		return w.file.Close()
-	}
-	return nil
+	w.closeOnce.Do(func() {
+		w.mu.Lock()
+		w.closed = true
+		close(w.closeCh)
+		w.mu.Unlock()
+
+		// 等写协程排空队列、写完最后一批日志后退出，再关文件
+		<-w.done
+
+		if w.file != nil {
+			w.closeErr = w.file.Close()
+			w.file = nil
+		}
+	})
+	return w.closeErr
 }
 
 // Stats returns the number of dropped logs
 func (w *AsyncRotateWriter) Stats() uint64 {
-	return w.dropCnt
+	return w.dropCnt.Load()
 }
 
 // InitLogger initializes the global logger
@@ -334,12 +376,13 @@ func InitLogger(logLevel string, logFile string, broadcaster *LogBroadcaster) (*
 	))
 
 	// File Core
+	var fileWriter *AsyncRotateWriter
 	if logFile != "" {
 		// Create async rotate writer with 10MB max size and 1000 buffer
-		rw := NewAsyncRotateWriter(logFile, 10, 1000)
+		fileWriter = NewAsyncRotateWriter(logFile, 10, 1000)
 		cores = append(cores, zapcore.NewCore(
 			fileEncoder,
-			zapcore.AddSync(rw),
+			zapcore.AddSync(fileWriter),
 			level,
 		))
 	}
@@ -365,5 +408,55 @@ func InitLogger(logLevel string, logFile string, broadcaster *LogBroadcaster) (*
 	zap.ReplaceGlobals(logger)
 	zap.RedirectStdLog(logger)
 
+	// 日志包持有文件写入器的生命周期：重新初始化时关闭上一代写入器，
+	// 进程关停时由 Close 关闭当前写入器
+	adoptWriter(logger, fileWriter)
+
 	return logger, nil
+}
+
+// 全局日志写入器：InitLogger 换新时关闭旧写入器，Close 关停时关闭当前写入器，
+// 避免后台协程与文件句柄泄漏。
+var (
+	globalMu     sync.Mutex
+	globalWriter *AsyncRotateWriter
+	globalLogger *zap.Logger
+)
+
+// adoptWriter hands the file writer to the package so its lifecycle follows the
+// global logger: the previous writer, if any, is flushed and closed.
+func adoptWriter(l *zap.Logger, w *AsyncRotateWriter) {
+	globalMu.Lock()
+	prev := globalWriter
+	globalWriter = w
+	globalLogger = l
+	globalMu.Unlock()
+
+	if prev == nil || prev == w {
+		return
+	}
+	if err := prev.Close(); err != nil {
+		_, _ = os.Stderr.WriteString("Logger: close previous writer: " + err.Error() + "\n")
+	}
+}
+
+// Close flushes the global logger and shuts down the async file writer it owns.
+// Call it at the end of graceful shutdown so logs still queued in the writer
+// reach the file. It is safe to call more than once.
+func Close() error {
+	globalMu.Lock()
+	writer := globalWriter
+	lg := globalLogger
+	globalWriter = nil
+	globalMu.Unlock()
+
+	if lg != nil {
+		// zap 的 Sync 会把 core 里尚未落盘的内容写出；stdout 不是可同步设备时
+		// 返回的 EINVAL 属正常情况，不影响文件日志
+		_ = lg.Sync()
+	}
+	if writer == nil {
+		return nil
+	}
+	return writer.Close()
 }

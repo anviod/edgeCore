@@ -128,6 +128,13 @@ func main() {
 		zap.L().Warn("Failed to create logs directory", zap.Error(err))
 	}
 	logger.InitLogger(cfg.Server.LogLevel, "logs/gateway.edgeCore.log", logBroadcaster)
+	// 关停时关闭日志写入器：defer 后进先出，此处在其他组件停止之后最后执行，
+	// 保证关停过程自身的日志也写入文件
+	defer func() {
+		if err := logger.Close(); err != nil {
+			_, _ = os.Stderr.WriteString("Failed to close log writer: " + err.Error() + "\n")
+		}
+	}()
 	zap.L().Info("Logger initialized", zap.String("level", cfg.Server.LogLevel), zap.String("file", "logs/gateway.edgeCore.log"))
 	zap.L().Info("Build info",
 		zap.String("version", model.Version),
