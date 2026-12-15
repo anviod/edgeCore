@@ -6,6 +6,7 @@ toolchain go1.27.4
 
 require (
 	github.com/anviod/EtherCAT v1.0.3
+	github.com/anviod/IEC-60870-5-104 v0.0.1
 	github.com/anviod/bacnet v0.0.10
 	github.com/anviod/ethernet-ip v0.0.6
 	github.com/anviod/fins v0.0.0-20260623041119-337148808ff7
@@ -26,7 +27,6 @@ require (
 	github.com/shirou/gopsutil/v4 v4.26.10
 	github.com/simonvetter/modbus v1.6.4
 	github.com/stretchr/testify v1.12.1
-	github.com/thinkgos/go-iecp5 v1.2.1
 	github.com/xuri/excelize/v2 v2.11.1
 	go.etcd.io/bbolt v1.5.0-rc.0
 	go.uber.org/zap v1.28.0

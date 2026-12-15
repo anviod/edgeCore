@@ -17,6 +17,9 @@ func init() {
 	})
 }
 
+// ICE104Driver is the edgeCore driver for IEC 60870-5-104 controlled
+// stations. The protocol stack lives in the public library
+// github.com/anviod/IEC-60870-5-104 (asdu/protocol/master packages).
 type ICE104Driver struct {
 	config    model.DriverConfig
 	transport *ICE104Transport
@@ -65,12 +68,31 @@ func (d *ICE104Driver) SetSlaveID(_ uint8) error {
 	return nil
 }
 
-func (d *ICE104Driver) SetDeviceConfig(config map[string]any) error {
+// ScheduleReconnect implements drv.ReconnectScheduler: the channel watchdog
+// calls it when Health() reports Bad, asking the transport to reconnect.
+func (d *ICE104Driver) ScheduleReconnect(ctx context.Context, timeout time.Duration) {
 	if d.transport != nil {
-		d.transport.cfg = parseDeviceConfig(config)
+		d.transport.ScheduleReconnect()
 	}
+}
+
+func (d *ICE104Driver) SetDeviceConfig(config map[string]any) error {
+	if d.transport == nil {
+		return nil
+	}
+	// Device-level config overrides channel-level keys only. edgeCore passes
+	// the (usually sparse) device config here — replacing the whole config
+	// would reset channel settings such as commonAddress to defaults.
+	merged := make(map[string]any, len(d.config.Config)+len(config))
+	for k, v := range d.config.Config {
+		merged[k] = v
+	}
+	for k, v := range config {
+		merged[k] = v
+	}
+	d.transport.UpdateConfig(parseDeviceConfig(merged))
 	if d.scheduler != nil {
-		d.scheduler.cfg = parseDeviceConfig(config)
+		d.scheduler.cfg = parseDeviceConfig(merged)
 	}
 	return nil
 }

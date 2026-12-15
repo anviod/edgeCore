@@ -6,6 +6,8 @@ github.com/andybalholm/brotli v1.2.7 h1:UgafRPGMam5ySHfRkhthMqOFA6IFoeF3D7mWIDLj
 github.com/andybalholm/brotli v1.2.7/go.mod h1:rzTDkvFWvIrjDXZHkuS16NPggd91W3kUSvPlQ1pLaKY=
 github.com/anviod/EtherCAT v1.0.3 h1:jN4ewAK10D1JowKMiO6DKCMsKGAsH2xWbd9kjEM5kzI=
 github.com/anviod/EtherCAT v1.0.3/go.mod h1:RfpacLlMfodIwpd+SjPUSYzsFVgdICQzuUPh6AGSDIk=
+github.com/anviod/IEC-60870-5-104 v0.0.1 h1:J3GuiiCyKKML2d/hFT0YB+7n2jRNsEoUFnes4wStCM4=
+github.com/anviod/IEC-60870-5-104 v0.0.1/go.mod h1:3pRM5vHh1dvEUVw5Bwc5ItiZpdE/WnIaXlbYSu9NzG4=
 github.com/anviod/bacnet v0.0.10 h1:x29b+sWkFMcC2KZrLhp4gAToHk1fZYKPg2LyDP5TIcc=
 github.com/anviod/bacnet v0.0.10/go.mod h1:ChbiEAksw/uYDUJfi4IG0cJpmq8R9tBFMjplv5bkYoE=
 github.com/anviod/ethernet-ip v0.0.6 h1:aBLxJRcuNYCuxDhrTi4qfdxA8gp962EF67BYJrHHecw=
@@ -116,8 +118,6 @@ github.com/simonvetter/modbus v1.6.4 h1:E03lBz/JftDza/+Ue+vxwkNZ/WW1xiqyFCUQ4Nhq
 github.com/simonvetter/modbus v1.6.4/go.mod h1:hh90ZaTaPLcK2REj6/fpTbiV0J6S7GWmd8q+GVRObPw=
 github.com/stretchr/testify v1.12.1 h1:EuwCh5fleGS7H32xRwO3wRGT7DxrDhLAT6FF8MpWDWE=
 github.com/stretchr/testify v1.12.1/go.mod h1:MDEgiDPPsNp5cuIrHPPCyornHKgEVbtFUmoNlxoYthg=
-github.com/thinkgos/go-iecp5 v1.2.1 h1:p5l8FGNtMpOQ2BMCmUHT+3eSG/Ley6Uv6xFt5j8MNFI=
-github.com/thinkgos/go-iecp5 v1.2.1/go.mod h1:jUgKVFgiyamwD0/eWgx3wbGcVojeiTouvJsLe6CyKmM=
 github.com/tiendc/go-deepcopy v1.7.2 h1:Ut2yYR7W9tWjTQitganoIue4UGxZwCcJy3orjrrIj44=
 github.com/tiendc/go-deepcopy v1.7.2/go.mod h1:4bKjNC2r7boYOkD2IOuZpYjmlDdzjbpTRyCx+goBCJQ=
 github.com/tklauser/go-sysconf v0.4.0 h1:7H0uAN+7RkwWRaxhYXDLqa5V3LPrJeV8wmD9dRUgPQU=

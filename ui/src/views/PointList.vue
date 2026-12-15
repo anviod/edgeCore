@@ -26,6 +26,15 @@
             <template #icon><IconUpload /></template>
             导入点位
           </a-button>
+          <a-button type="outline" status="normal" size="small" :loading="xlsxExportLoading" @click="exportPointsXlsx">
+            <template #icon><IconDownload /></template>
+            导出 XLSX
+          </a-button>
+          <a-button type="outline" status="normal" size="small" :loading="xlsxDialog.picking" @click="openXlsxImport">
+            <template #icon><IconUpload /></template>
+            导入 XLSX
+          </a-button>
+          <input ref="xlsxFileRef" type="file" accept=".xlsx" style="display:none" @change="onXlsxFileChange" />
           <a-button type="outline" status="success" size="small" @click="openAddDialog">
             <template #icon><IconPlus /></template>
             新增点位
@@ -978,6 +987,68 @@
       </a-form>
     </a-modal>
 
+    <!-- 导入 XLSX（导出表回读 · 一致性校验）Dialog -->
+    <a-modal
+      v-model:visible="xlsxDialog.visible"
+      title="导入 XLSX · 一致性校验"
+      :width="900"
+      modal-class="channel-config-modal channel-config-modal--batch"
+      :ok-loading="xlsxDialog.loading"
+      :ok-text="xlsxDialog.replace ? '覆盖导入' : '合并导入'"
+      @ok="confirmXlsxImport"
+      @cancel="xlsxDialog.visible = false"
+    >
+      <p class="modal-intro modal-intro--compact">
+        上传本页「导出 XLSX」生成的表格，先做一致性校验（不落库）：对照设备现有点位给出新增 / 冲突 / 警告，确认无误后再导入。
+      </p>
+      <template v-if="xlsxDialog.preview">
+        <div class="xlsx-check-stats">
+          <span class="xlsx-check-stat">文件点位 <b>{{ xlsxDialog.preview.total_points || 0 }}</b></span>
+          <span class="xlsx-check-stat">现有点位 <b>{{ (xlsxDialog.preview.existing_points && xlsxDialog.preview.existing_points[deviceId]) || 0 }}</b></span>
+          <span class="xlsx-check-stat" :class="{ 'xlsx-check-stat--bad': (xlsxDialog.preview.conflicts || []).length }">冲突 <b>{{ (xlsxDialog.preview.conflicts || []).length }}</b></span>
+          <span class="xlsx-check-stat" :class="{ 'xlsx-check-stat--bad': (xlsxDialog.preview.warnings || []).length }">警告 <b>{{ (xlsxDialog.preview.warnings || []).length }}</b></span>
+        </div>
+
+        <div v-if="(xlsxDialog.preview.conflicts || []).length" class="xlsx-check-section">
+          <div class="field-label">与现有点位冲突（ID 相同但字段不同）</div>
+          <div class="xlsx-check-list">
+            <div v-for="(c, i) in xlsxDialog.preview.conflicts" :key="'c' + i" class="xlsx-check-item">{{ c }}</div>
+          </div>
+        </div>
+
+        <div v-if="(xlsxDialog.preview.warnings || []).length" class="xlsx-check-section">
+          <div class="field-label">警告</div>
+          <div class="xlsx-check-list">
+            <div v-for="(w, i) in xlsxDialog.preview.warnings" :key="'w' + i" class="xlsx-check-item">{{ w }}</div>
+          </div>
+        </div>
+
+        <div class="field-label batch-preview-block__label">校验通过的点位明细</div>
+        <a-table
+          v-if="(xlsxDialog.preview.rows || []).length"
+          :data="xlsxDialog.preview.rows"
+          :columns="xlsxPreviewColumns"
+          :pagination="{ pageSize: 10, showTotal: true }"
+          :scroll="{ y: 260 }"
+          size="small"
+          class="import-preview-table"
+        >
+          <template #readwrite="{ record }">
+            <a-tag v-if="record.readwrite" size="small">{{ record.readwrite }}</a-tag>
+          </template>
+        </a-table>
+        <a-empty v-else description="文件中没有点位" />
+
+        <div class="batch-form-row xlsx-replace-row">
+          <a-checkbox v-model="xlsxDialog.replace">
+            覆盖导入（删除现有点位后按文件重建）
+            <span v-if="xlsxDialog.preview.replace_suggest" class="xlsx-replace-hint">检测到冲突，建议开启</span>
+          </a-checkbox>
+        </div>
+      </template>
+      <a-empty v-else description="请先选择 XLSX 文件" />
+    </a-modal>
+
     <!-- Delete Confirmation Dialog -->
     <a-modal v-model:visible="deleteDialog.visible" width="400px" @ok="executeDelete" @cancel="deleteDialog.visible = false">
       <template #title>
@@ -1300,6 +1371,7 @@ import {
   IconEdit, IconFile, IconBug, IconCheckCircle, IconClockCircle,
   IconCloseCircle, IconScan, IconCopy, IconClose, IconThunderbolt,
   IconTag, IconFolder, IconSend, IconQuestionCircle, IconUpload, IconCode, IconUndo,
+  IconDownload,
 } from '@arco-design/web-vue/es/icon'
 import { Message, Modal } from '@arco-design/web-vue'
 import HelpDrawer from '../components/HelpDrawer.vue'
@@ -2829,6 +2901,105 @@ const submitImport = async () => {
         Message.error('批量导入失败: ' + (e.message || e))
     } finally {
         importDialog.loading = false
+    }
+}
+
+// ===== XLSX 导出 / 导入（导出表回读一致性校验）=====
+const xlsxExportLoading = ref(false)
+const xlsxFileRef = ref(null)
+const xlsxDialog = reactive({
+    visible: false,
+    picking: false,
+    loading: false,
+    replace: false,
+    file: null,
+    fileName: '',
+    preview: null,
+})
+
+const xlsxPreviewColumns = [
+    { title: 'ID', dataIndex: 'point_id', width: 160, ellipsis: true },
+    { title: '名称', dataIndex: 'point_name', width: 140, ellipsis: true },
+    { title: '地址', dataIndex: 'address', width: 100 },
+    { title: '类型', dataIndex: 'datatype', width: 100 },
+    { title: '读写', slotName: 'readwrite', width: 80 },
+]
+
+const exportPointsXlsx = async () => {
+    xlsxExportLoading.value = true
+    try {
+        const url = channelDeviceApiPath(channelId.value, deviceId.value, 'export') + '?format=xlsx'
+        const res = await request.get(url, { responseType: 'blob' })
+        let name = `points_${channelId.value}_${deviceId.value}.xlsx`
+        const cd = (res.headers && (res.headers['content-disposition'] || res.headers['Content-Disposition'])) || ''
+        const m = cd.match(/filename="?([^";]+)"?/)
+        if (m) name = decodeURIComponent(m[1])
+        const blobUrl = URL.createObjectURL(res.data)
+        const a = document.createElement('a')
+        a.href = blobUrl
+        a.download = name
+        a.click()
+        URL.revokeObjectURL(blobUrl)
+        Message.success('已导出 XLSX')
+    } catch (e) {
+        Message.error('导出失败: ' + (e.message || e))
+    } finally {
+        xlsxExportLoading.value = false
+    }
+}
+
+const openXlsxImport = () => {
+    if (xlsxFileRef.value) {
+        xlsxFileRef.value.value = ''
+        xlsxFileRef.value.click()
+    }
+}
+
+const onXlsxFileChange = async (e) => {
+    const file = e.target.files && e.target.files[0]
+    e.target.value = ''
+    if (!file) return
+    xlsxDialog.file = file
+    xlsxDialog.fileName = file.name
+    xlsxDialog.loading = true
+    try {
+        const fd = new FormData()
+        fd.append('file', file)
+        const url = channelDeviceApiPath(channelId.value, deviceId.value, 'import-preview')
+        const { data } = await request.post(url, fd, { headers: { 'Content-Type': 'multipart/form-data' } })
+        xlsxDialog.preview = data
+        xlsxDialog.replace = !!(data && data.replace_suggest)
+        xlsxDialog.visible = true
+    } catch (err) {
+        const msg = (err.response && err.response.data && err.response.data.error) || err.message || err
+        Message.error('校验失败: ' + msg)
+    } finally {
+        xlsxDialog.loading = false
+    }
+}
+
+const confirmXlsxImport = async () => {
+    if (!xlsxDialog.file) {
+        Message.warning('请先选择 XLSX 文件')
+        return
+    }
+    xlsxDialog.loading = true
+    try {
+        const fd = new FormData()
+        fd.append('file', xlsxDialog.file)
+        const url = channelDeviceApiPath(channelId.value, deviceId.value, 'import') +
+            (xlsxDialog.replace ? '?replace=true' : '?replace=false')
+        const { data } = await request.post(url, fd, { headers: { 'Content-Type': 'multipart/form-data' } })
+        Message.success(`导入成功：${data.points || 0} 个点位（replace=${data.replace}）`)
+        xlsxDialog.visible = false
+        xlsxDialog.preview = null
+        xlsxDialog.file = null
+        await fetchPoints({ force: true })
+    } catch (err) {
+        const msg = (err.response && err.response.data && err.response.data.error) || err.message || err
+        Message.error('导入失败: ' + msg)
+    } finally {
+        xlsxDialog.loading = false
     }
 }
 
@@ -4657,5 +4828,49 @@ const normalizeWriteValue = () => {
 .import-status--bad {
   color: #f53f3f;
   font-size: 12px;
+}
+
+/* 导入 XLSX 一致性校验 */
+.xlsx-check-stats {
+  display: flex;
+  gap: 16px;
+  flex-wrap: wrap;
+  margin-bottom: 12px;
+}
+.xlsx-check-stat {
+  font-size: 13px;
+  color: var(--color-text-2, #4e5969);
+}
+.xlsx-check-stat b {
+  margin-left: 4px;
+  font-weight: 600;
+}
+.xlsx-check-stat--bad b {
+  color: #f53f3f;
+}
+.xlsx-check-section {
+  margin-bottom: 12px;
+}
+.xlsx-check-list {
+  max-height: 140px;
+  overflow-y: auto;
+  border: 1px solid var(--color-border-2, #e5e6eb);
+  border-radius: 4px;
+  padding: 6px 10px;
+  font-size: 12px;
+  line-height: 1.8;
+  color: var(--color-text-2, #4e5969);
+  background: var(--color-fill-1, #f7f8fa);
+}
+.xlsx-check-item {
+  word-break: break-all;
+}
+.xlsx-replace-row {
+  margin-top: 12px;
+}
+.xlsx-replace-hint {
+  margin-left: 8px;
+  font-size: 12px;
+  color: #ff7d00;
 }
 </style>

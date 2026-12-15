@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"math"
 	"strconv"
 	"strings"
 	"time"
@@ -328,7 +329,7 @@ func (s *Server) importDeviceConfig(c *fiber.Ctx) error {
 		return c.Status(400).JSON(fiber.Map{"error": "empty file: upload .json or .xlsx"})
 	}
 
-	payload, err := parseDeviceImportBody(body)
+	payload, err := parseDeviceImportBody(body, ch.Protocol)
 	if err != nil {
 		return c.Status(400).JSON(fiber.Map{"error": "parse failed: " + err.Error()})
 	}
@@ -372,7 +373,7 @@ func (s *Server) importChannelDevices(c *fiber.Ctx) error {
 		return c.Status(400).JSON(fiber.Map{"error": "empty file"})
 	}
 
-	payload, err := parseChannelImportBody(body)
+	payload, err := parseChannelImportBody(body, ch.Protocol)
 	if err != nil {
 		return c.Status(400).JSON(fiber.Map{"error": "parse failed: " + err.Error()})
 	}
@@ -460,14 +461,18 @@ type importPoint struct {
 }
 
 func readUploadedBody(c *fiber.Ctx) []byte {
-	if b := c.Body(); len(b) > 0 {
-		return b
-	}
+	// multipart 上传必须优先取文件：c.Body() 对 multipart 返回原始表单体，
+	// 其开头既不是 JSON 也不是 PK 魔数，会被误判为 unknown file。
 	if fh, err := c.FormFile("file"); err == nil {
 		f, _ := fh.Open()
 		buf, _ := io.ReadAll(f)
 		_ = f.Close()
-		return buf
+		if len(buf) > 0 {
+			return buf
+		}
+	}
+	if b := c.Body(); len(b) > 0 {
+		return b
 	}
 	return nil
 }
@@ -479,22 +484,22 @@ func isXLSXBody(b []byte) bool {
 }
 
 // parseDeviceImportBody 自动识别 JSON / XLSX
-func parseDeviceImportBody(body []byte) (*importDevicePayload, error) {
+func parseDeviceImportBody(body []byte, protocol string) (*importDevicePayload, error) {
 	if isJSONBody(body) {
 		return parseDeviceJSON(body)
 	}
 	if isXLSXBody(body) {
-		return parseDeviceXLSX(body)
+		return parseDeviceXLSX(body, protocol)
 	}
 	return nil, fmt.Errorf("unknown file (expect .json / .xlsx)")
 }
 
-func parseChannelImportBody(body []byte) (*importChannelPayload, error) {
+func parseChannelImportBody(body []byte, protocol string) (*importChannelPayload, error) {
 	if isJSONBody(body) {
 		return parseChannelJSON(body)
 	}
 	if isXLSXBody(body) {
-		return parseChannelXLSX(body)
+		return parseChannelXLSX(body, protocol)
 	}
 	return nil, fmt.Errorf("unknown file (expect .json / .xlsx)")
 }
@@ -503,7 +508,11 @@ func parseChannelImportBody(body []byte) (*importChannelPayload, error) {
 func parseDeviceJSON(body []byte) (*importDevicePayload, error) {
 	var out importDevicePayload
 	// 优先完整备份结构
-	if err := json.Unmarshal(body, &struct{ Device importDevice `json:"device"` }{Device: out.Device}); err == nil && out.Device.ID != "" {
+	var wrapper struct {
+		Device importDevice `json:"device"`
+	}
+	if err := json.Unmarshal(body, &wrapper); err == nil && wrapper.Device.ID != "" {
+		out.Device = wrapper.Device
 		return &out, nil
 	}
 	// 直接设备 JSON
@@ -515,7 +524,11 @@ func parseDeviceJSON(body []byte) (*importDevicePayload, error) {
 
 func parseChannelJSON(body []byte) (*importChannelPayload, error) {
 	var out importChannelPayload
-	if err := json.Unmarshal(body, &struct{ Devices []importDevice `json:"devices"` }{Devices: out.Devices}); err == nil && len(out.Devices) > 0 {
+	var wrapper struct {
+		Devices []importDevice `json:"devices"`
+	}
+	if err := json.Unmarshal(body, &wrapper); err == nil && len(wrapper.Devices) > 0 {
+		out.Devices = wrapper.Devices
 		return &out, nil
 	}
 	if err := json.Unmarshal(body, &out.Devices); err == nil && len(out.Devices) > 0 {
@@ -525,8 +538,8 @@ func parseChannelJSON(body []byte) (*importChannelPayload, error) {
 }
 
 // --- XLSX ---
-func parseDeviceXLSX(body []byte) (*importDevicePayload, error) {
-	devices, err := parseXLSX(body)
+func parseDeviceXLSX(body []byte, protocol string) (*importDevicePayload, error) {
+	devices, err := parseXLSX(body, protocol)
 	if err != nil {
 		return nil, err
 	}
@@ -542,8 +555,8 @@ func parseDeviceXLSX(body []byte) (*importDevicePayload, error) {
 	return &importDevicePayload{Device: merged}, nil
 }
 
-func parseChannelXLSX(body []byte) (*importChannelPayload, error) {
-	devices, err := parseXLSX(body)
+func parseChannelXLSX(body []byte, protocol string) (*importChannelPayload, error) {
+	devices, err := parseXLSX(body, protocol)
 	if err != nil {
 		return nil, err
 	}
@@ -554,7 +567,7 @@ func parseChannelXLSX(body []byte) (*importChannelPayload, error) {
 }
 
 // parseXLSX 从 Excel 文件解析 devices + points 两张表，按设备 ID 聚合。
-func parseXLSX(body []byte) ([]importDevice, error) {
+func parseXLSX(body []byte, protocol string) ([]importDevice, error) {
 	f, err := excelize.OpenReader(bytes.NewReader(body))
 	if err != nil {
 		return nil, fmt.Errorf("xlsx: %w", err)
@@ -635,14 +648,18 @@ func parseXLSX(body []byte) ([]importDevice, error) {
 	}
 
 	// 归一化 + 字段级警告：填充默认值、修正枚举值时记录下来让前端提示
+	// 寄存器类型/功能码默认填充只对 Modbus 协议生效；IEC104 等其它协议的
+	// 导出回读里这两列是零值回显（RegHolding=0），不应被 mutation，否则
+	// 一致性比对会把每个点位判为字段变化。
+	modbusLike := strings.Contains(strings.ToLower(protocol), "modbus")
 	for id, d := range byID {
 		for i := range d.Points {
 			pt := &d.Points[i]
-			if pt.RegisterType == "" {
+			if pt.RegisterType == "" && modbusLike {
 				pt.RegisterType = "Holding Registers"
 				pt.Warnings = append(pt.Warnings, "寄存器类型未指定，按保持寄存器处理")
 			}
-			if pt.FunctionCode == 0 {
+			if pt.FunctionCode == 0 && modbusLike {
 				rt := model.ParseRegisterType(pt.RegisterType)
 				if rt != model.RegCustom {
 					pt.FunctionCode = rt.Code()
@@ -753,26 +770,77 @@ func (p *importChannelPayload) validate() error {
 	return nil
 }
 
+// findDevicePointConflicts is the consistency check for "export → re-import":
+// a point with the same ID and identical fields is consistent (no conflict);
+// same ID with differing fields is a conflict; a new ID is a merge-add.
 func (p *importDevicePayload) findDevicePointConflicts(existing *model.Device) []string {
-	type sig struct{ rt, fc, addr string }
-	existingID := map[string]struct{}{}
-	existingSig := map[sig]struct{}{}
-	for _, pt := range existing.Points {
-		existingID[pt.ID] = struct{}{}
-		existingSig[sig{pt.RegisterType.String(), fmt.Sprintf("%d", pt.FunctionCode), pt.Address}] = struct{}{}
+	existingByID := make(map[string]*model.Point, len(existing.Points))
+	existingSig := make(map[string]string, len(existing.Points)) // group+address -> id
+	for i := range existing.Points {
+		pt := &existing.Points[i]
+		existingByID[pt.ID] = pt
+		existingSig[strings.ToLower(pt.Group)+"|"+pt.Address] = pt.ID
 	}
+
 	var conflicts []string
-	for _, pt := range p.Device.Points {
-		if pt.ID != "" {
-			if _, dup := existingID[pt.ID]; dup {
-				conflicts = append(conflicts, fmt.Sprintf("point id %q already exists", pt.ID))
-			}
+	for _, in := range makeModelPoints(p.Device.Points) {
+		if in.ID == "" {
+			continue
 		}
-		if _, dup := existingSig[sig{pt.RegisterType, fmt.Sprintf("%d", pt.FunctionCode), pt.Address}]; dup {
-			conflicts = append(conflicts, fmt.Sprintf("address %q (%s, fc=%d) conflicts", pt.Address, pt.RegisterType, pt.FunctionCode))
+		if diff := pointFieldDiff(existingByID[in.ID], in); len(diff) > 0 {
+			conflicts = append(conflicts, fmt.Sprintf(
+				"point %q fields differ: %s", in.ID, strings.Join(diff, ", ")))
+			continue
+		}
+		// ID 一致且字段一致：再查同地址被改挂到别的 ID 的情况
+		key := strings.ToLower(in.Group) + "|" + in.Address
+		if owner, ok := existingSig[key]; ok && owner != in.ID {
+			conflicts = append(conflicts, fmt.Sprintf(
+				"address %q (group %s) is bound to point %q, not %q",
+				in.Address, in.Group, owner, in.ID))
 		}
 	}
 	return conflicts
+}
+
+// pointFieldDiff returns the labels of fields that differ between the stored
+// point and the imported one. cur == nil means the point is new.
+func pointFieldDiff(cur *model.Point, in model.Point) []string {
+	if cur == nil {
+		return nil
+	}
+	eq := func(a, b string) bool { return strings.EqualFold(strings.TrimSpace(a), strings.TrimSpace(b)) }
+	type cmp struct{ label string; same bool }
+	// function_code: 0 表示「未配置」（RegHolding=0 是零值，非 Modbus 协议恒如此）。
+	// 回读表会被默认填充为寄存器类型默认码，语义等价，不视为字段变化。
+	fcSame := cur.FunctionCode == in.FunctionCode ||
+		(cur.FunctionCode == 0 && in.FunctionCode == in.RegisterType.FunctionCode())
+	checks := []cmp{
+		{"name", eq(cur.Name, in.Name)},
+		{"address", eq(cur.Address, in.Address)},
+		{"datatype", eq(cur.DataType, in.DataType)},
+		{"parse_type", eq(cur.ParseType, in.ParseType)},
+		{"format", eq(cur.Format, in.Format)},
+		{"word_order", eq(cur.WordOrder, in.WordOrder)},
+		{"read_formula", eq(cur.ReadFormula, in.ReadFormula)},
+		{"write_formula", eq(cur.WriteFormula, in.WriteFormula)},
+		{"unit", eq(cur.Unit, in.Unit)},
+		{"readwrite", eq(cur.ReadWrite, in.ReadWrite)},
+		{"group", eq(cur.Group, in.Group)},
+		{"scan_class", eq(cur.ScanClass, in.ScanClass)},
+		{"report_mode", eq(cur.ReportMode, in.ReportMode)},
+		{"scale", math.Abs(cur.Scale-in.Scale) < 1e-9},
+		{"offset", math.Abs(cur.Offset-in.Offset) < 1e-9},
+		{"register_type", cur.RegisterType == in.RegisterType},
+		{"function_code", fcSame},
+	}
+	var diff []string
+	for _, c := range checks {
+		if !c.same {
+			diff = append(diff, c.label)
+		}
+	}
+	return diff
 }
 
 // ====== 应用 ======
@@ -905,7 +973,7 @@ func (s *Server) previewDeviceImport(c *fiber.Ctx) error {
 	if len(body) == 0 {
 		return c.Status(400).JSON(fiber.Map{"error": "empty file"})
 	}
-	payload, err := parseDeviceImportBody(body)
+	payload, err := parseDeviceImportBody(body, ch.Protocol)
 	if err != nil {
 		return c.Status(400).JSON(fiber.Map{"error": "parse failed: " + err.Error()})
 	}
@@ -927,7 +995,7 @@ func (s *Server) previewChannelImport(c *fiber.Ctx) error {
 	if len(body) == 0 {
 		return c.Status(400).JSON(fiber.Map{"error": "empty file"})
 	}
-	payload, err := parseChannelImportBody(body)
+	payload, err := parseChannelImportBody(body, ch.Protocol)
 	if err != nil {
 		return c.Status(400).JSON(fiber.Map{"error": "parse failed: " + err.Error()})
 	}

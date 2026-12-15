@@ -2,130 +2,197 @@ package ice104
 
 import (
 	"context"
-	"encoding/binary"
 	"fmt"
-	"io"
 	"net"
 	"sync"
 	"sync/atomic"
 	"time"
 
+	"github.com/anviod/IEC-60870-5-104/asdu"
+	libmaster "github.com/anviod/IEC-60870-5-104/master"
+	"github.com/anviod/IEC-60870-5-104/protocol"
 	"go.uber.org/zap"
 )
 
+// commandEvent is one control-direction confirmation (COT=ActCon) received
+// from the controlled station.
+type commandEvent struct {
+	typeID   asdu.TypeID
+	ioa      uint32
+	negative bool
+}
+
+// ICE104Transport owns the IEC 104 master session, the shadow value cache
+// and the control-command flows. The protocol stack (APCI k/w, t0..t3,
+// TESTFR, STARTDT, auto reconnect) is provided by the public
+// github.com/anviod/IEC-60870-5-104/master package.
 type ICE104Transport struct {
 	cfg deviceConfig
 
-	conn               net.Conn
-	connected          atomic.Bool
+	mu         sync.Mutex
+	master     *libmaster.Master
+	connecting atomic.Bool
+
+	// sessionCtx owns the master lifetime. It must NOT be the caller's
+	// connect context: edgeCore cancels that one right after Connect
+	// returns, which would tear down an established session.
+	sessionCtx    context.Context
+	sessionCancel context.CancelFunc
+
+	// reconnectMu serialises self-healing reconnects (single flight).
+	reconnectMu sync.Mutex
+
 	connectTime        time.Time
 	lastDisconnectTime time.Time
-	reconnectCount     atomic.Int32
+	reconnectCount     atomic.Int64
 	localAddr          string
-	remoteAddr         string
-
-	sendSeq atomic.Uint32
-	recvSeq atomic.Uint32
 
 	cacheMu sync.RWMutex
 	cache   map[string]cachedPoint
 
-	readCancel context.CancelFunc
-	readWG     sync.WaitGroup
+	// writeEcho remembers the last successfully issued control command per
+	// control point key ("TI:IOA"). Write-only points are never reported by
+	// the controlled station as monitor data, so reads serve the echo.
+	writeEchoMu sync.RWMutex
+	writeEcho   map[string]cachedPoint
 
-	writeMu sync.Mutex
+	// general interrogation synchronisation, guarded by giMu
+	giMu     sync.Mutex
+	giConCh  chan struct{}
+	giTermCh chan struct{}
+
+	cmdCh chan commandEvent
+
+	decoder *ICE104Decoder
+
+	// periodic tasks
+	stopCh   chan struct{}
+	stopOnce sync.Once
 }
 
 func NewICE104Transport(cfg map[string]any) *ICE104Transport {
 	return &ICE104Transport{
-		cfg:   parseDeviceConfig(cfg),
-		cache: make(map[string]cachedPoint),
+		cfg:       parseDeviceConfig(cfg),
+		cache:     make(map[string]cachedPoint),
+		writeEcho: make(map[string]cachedPoint),
+		cmdCh:     make(chan commandEvent, 64),
+		decoder:   NewICE104Decoder(),
+		stopCh:    make(chan struct{}),
 	}
 }
 
-func (t *ICE104Transport) Connect(ctx context.Context) error {
-	t.writeMu.Lock()
-	defer t.writeMu.Unlock()
+// asduHandler implements the library master.Handler interface, routing
+// monitoring ASDUs into the cache and confirmations into waiters.
+type asduHandler struct {
+	t *ICE104Transport
+}
 
-	if t.connected.Load() {
+var _ libmaster.Handler = asduHandler{}
+
+func (h asduHandler) InterrogationHandler(_ asdu.Connect, a *asdu.ASDU) error {
+	// The master routes every C_IC_NA_1 here: both the ActCon and the
+	// ActTerm reply of a general interrogation.
+	switch a.Coa.Cause {
+	case asdu.ActivationCon:
+		h.t.signalGI(h.t.giConCh)
+	case asdu.ActivationTerm:
+		h.t.signalGI(h.t.giConCh)
+		h.t.signalGI(h.t.giTermCh)
+	}
+	return nil
+}
+
+func (h asduHandler) CounterInterrogationHandler(_ asdu.Connect, a *asdu.ASDU) error {
+	if a.Coa.Cause == asdu.ActivationTerm {
+		h.t.signalGI(h.t.giTermCh)
+	}
+	return nil
+}
+
+func (h asduHandler) ReadHandler(_ asdu.Connect, a *asdu.ASDU) error {
+	h.t.storeMonitoring(a)
+	return nil
+}
+
+func (h asduHandler) TestCommandHandler(_ asdu.Connect, _ *asdu.ASDU) error      { return nil }
+func (h asduHandler) ClockSyncHandler(_ asdu.Connect, _ *asdu.ASDU) error        { return nil }
+func (h asduHandler) ResetProcessHandler(_ asdu.Connect, _ *asdu.ASDU) error     { return nil }
+func (h asduHandler) DelayAcquisitionHandler(_ asdu.Connect, _ *asdu.ASDU) error { return nil }
+
+func (h asduHandler) ASDUHandler(_ asdu.Connect, a *asdu.ASDU) error {
+	// Control-direction confirmations (COT=ActCon / ActDecon).
+	if isControlTypeID(a.Type) {
+		if a.Coa.Cause == asdu.ActivationCon {
+			ev := commandEvent{typeID: a.Type, negative: a.Coa.IsNegative}
+			switch a.Type {
+			case asdu.C_SC_NA_1:
+				info := a.GetSingleCmd()
+				ev.ioa = uint32(info.Ioa)
+			case asdu.C_DC_NA_1:
+				info := a.GetDoubleCmd()
+				ev.ioa = uint32(info.Ioa)
+			case asdu.C_SE_NA_1:
+				info := a.GetSetpointNormalCmd()
+				ev.ioa = uint32(info.Ioa)
+			case asdu.C_SE_NB_1:
+				info := a.GetSetpointCmdScaled()
+				ev.ioa = uint32(info.Ioa)
+			case asdu.C_SE_NC_1:
+				info := a.GetSetpointFloatCmd()
+				ev.ioa = uint32(info.Ioa)
+			case asdu.C_RC_NA_1:
+				info := a.GetStepCmd()
+				ev.ioa = uint32(info.Ioa)
+			case asdu.C_BO_NA_1:
+				info := a.GetBitsString32Cmd()
+				ev.ioa = uint32(info.Ioa)
+			default:
+				return nil
+			}
+			select {
+			case h.t.cmdCh <- ev:
+			default:
+			}
+		}
 		return nil
 	}
-
-	dialer := net.Dialer{Timeout: t.cfg.T0}
-	conn, err := dialer.DialContext(ctx, "tcp", t.cfg.remoteAddr())
-	if err != nil {
-		return fmt.Errorf("ice104 dial %s: %w", t.cfg.remoteAddr(), err)
-	}
-
-	t.conn = conn
-	t.localAddr = conn.LocalAddr().String()
-	t.remoteAddr = conn.RemoteAddr().String()
-	t.connectTime = time.Now()
-	t.reconnectCount.Add(1)
-	t.sendSeq.Store(0)
-	t.recvSeq.Store(0)
-
-	if err := t.sendUFrame(uTestFRAct); err != nil {
-		_ = conn.Close()
-		return fmt.Errorf("ice104 TESTFR: %w", err)
-	}
-	if err := t.readUFrame(ctx, uTestFRCon); err != nil {
-		_ = conn.Close()
-		return fmt.Errorf("ice104 TESTFR confirm: %w", err)
-	}
-	if err := t.sendUFrame(uStartDTAct); err != nil {
-		_ = conn.Close()
-		return fmt.Errorf("ice104 STARTDT: %w", err)
-	}
-	if err := t.readUFrame(ctx, uStartDTCon); err != nil {
-		_ = conn.Close()
-		return fmt.Errorf("ice104 STARTDT confirm: %w", err)
-	}
-
-	readCtx, cancel := context.WithCancel(context.Background())
-	t.readCancel = cancel
-	t.readWG.Add(1)
-	go t.readLoop(readCtx)
-
-	t.connected.Store(true)
-	zap.L().Info("[ICE104] connected", zap.String("remote", t.remoteAddr))
+	h.t.storeMonitoring(a)
 	return nil
 }
 
-func (t *ICE104Transport) Disconnect() error {
-	t.writeMu.Lock()
-	defer t.writeMu.Unlock()
-
-	if t.readCancel != nil {
-		t.readCancel()
-		t.readWG.Wait()
-		t.readCancel = nil
+func isControlTypeID(ti asdu.TypeID) bool {
+	switch ti {
+	case asdu.C_SC_NA_1, asdu.C_DC_NA_1, asdu.C_RC_NA_1, asdu.C_BO_NA_1,
+		asdu.C_SE_NA_1, asdu.C_SE_NB_1, asdu.C_SE_NC_1:
+		return true
 	}
+	return false
+}
 
-	if t.conn != nil {
-		_ = t.sendUFrame(uStopDTAct)
-		_ = t.conn.Close()
-		t.conn = nil
+func (t *ICE104Transport) signalGI(ch chan struct{}) {
+	select {
+	case ch <- struct{}{}:
+	default:
 	}
-	t.connected.Store(false)
-	t.lastDisconnectTime = time.Now()
+}
+
+// storeMonitoring decodes a monitoring ASDU and updates the shadow cache.
+func (t *ICE104Transport) storeMonitoring(a *asdu.ASDU) {
+	points := t.decoder.decodeASDU(a)
+	if len(points) == 0 {
+		return
+	}
 	t.cacheMu.Lock()
-	t.cache = make(map[string]cachedPoint)
-	t.cacheMu.Unlock()
-	return nil
-}
-
-func (t *ICE104Transport) IsConnected() bool {
-	return t.connected.Load()
-}
-
-func (t *ICE104Transport) GetConnectionMetrics() (connectionSeconds int64, reconnectCount int64, localAddr string, remoteAddr string, lastDisconnectTime time.Time) {
-	if !t.connectTime.IsZero() && t.connected.Load() {
-		connectionSeconds = int64(time.Since(t.connectTime).Seconds())
+	for _, p := range points {
+		if p.TS.IsZero() {
+			p.TS = time.Now()
+		}
+		t.cache[t.decoder.PointKey(p.TypeID, p.IOA)] = p
 	}
-	return connectionSeconds, int64(t.reconnectCount.Load()), t.localAddr, t.remoteAddr, t.lastDisconnectTime
+	t.cacheMu.Unlock()
 }
 
+// GetCached returns a cached point by cache key.
 func (t *ICE104Transport) GetCached(key string) (cachedPoint, bool) {
 	t.cacheMu.RLock()
 	defer t.cacheMu.RUnlock()
@@ -133,182 +200,451 @@ func (t *ICE104Transport) GetCached(key string) (cachedPoint, bool) {
 	return cp, ok
 }
 
-func (t *ICE104Transport) SendGeneralCall(ctx context.Context) error {
-	asdu := buildASDU(typeC_IC_NA_1, 1, cotActivation, t.cfg.CommonAddress, encodeGeneralInterrogation(0))
-	return t.sendIFrame(ctx, asdu)
-}
-
-func (t *ICE104Transport) SendSingleCommand(ctx context.Context, ioa uint32, execute bool) error {
-	asdu := buildASDU(typeC_SC_NA_1, 1, cotActivation, t.cfg.CommonAddress, encodeSingleCommand(ioa, execute))
-	return t.sendIFrame(ctx, asdu)
-}
-
-func (t *ICE104Transport) sendUFrame(ctrl byte) error {
-	if t.conn == nil {
-		return fmt.Errorf("not connected")
+// Connect establishes the TCP session and waits for STARTDT confirmation.
+// The library master keeps reconnecting in the background afterwards.
+func (t *ICE104Transport) Connect(ctx context.Context) error {
+	if t.IsConnected() {
+		return nil
 	}
-	frame := []byte{startByte, 0x04, ctrl, 0x00, 0x00, 0x00}
-	_, err := t.conn.Write(frame)
-	return err
+	cfg := t.currentCfg()
+	// Serialise concurrent Connect calls (channel start and device
+	// registration can race): the loser must not tear down the winner's
+	// freshly dialled master.
+	if !t.connecting.CompareAndSwap(false, true) {
+		return nil
+	}
+	defer t.connecting.Store(false)
+
+	t.mu.Lock()
+	// Close a stale session first (e.g. after a previous failed Connect).
+	if t.master != nil {
+		_ = t.master.Close()
+		t.master = nil
+	}
+	if t.sessionCancel != nil {
+		t.sessionCancel()
+	}
+	t.sessionCtx, t.sessionCancel = nil, nil
+	t.mu.Unlock()
+
+	opt := libmaster.NewOption()
+	if err := opt.AddRemoteServer(cfg.remoteAddr()); err != nil {
+		return fmt.Errorf("ice104 remote server %q: %w", cfg.remoteAddr(), err)
+	}
+	opt.SetConfig(protocol.Config{
+		ConnectTimeout0:   cfg.T0,
+		SendUnAckLimitK:   uint16(cfg.K),
+		SendUnAckTimeout1: cfg.T1,
+		RecvUnAckLimitW:   uint16(cfg.W),
+		RecvUnAckTimeout2: cfg.T2,
+		IdleTimeout3:      cfg.T3,
+	})
+	opt.SetReconnectInterval(cfg.RetryInterval)
+
+	handler := asduHandler{t: t}
+	m := libmaster.NewMaster(handler, opt)
+	m.LogMode(false)
+	m.SetOnConnectHandler(func(c *libmaster.Master) {
+		if conn := c.UnderlyingConn(); conn != nil {
+			t.mu.Lock()
+			t.localAddr = conn.LocalAddr().String()
+			if t.connectTime.IsZero() {
+				t.connectTime = time.Now()
+			} else {
+				t.reconnectCount.Add(1)
+			}
+			t.mu.Unlock()
+		}
+		c.SendStartDt()
+	})
+	m.SetConnectionLostHandler(func(*libmaster.Master) {
+		t.mu.Lock()
+		t.lastDisconnectTime = time.Now()
+		t.mu.Unlock()
+	})
+	m.StartContext(t.sessionContext())
+	t.mu.Lock()
+	t.master = m
+	t.mu.Unlock()
+	t.startPeriodicTasks()
+
+	// STARTDT confirmation is our "connected" criterion. The caller ctx
+	// bounds only this wait — the session itself lives on sessionContext.
+	deadline := time.Now().Add(cfg.T0)
+	for {
+		if m.IsActive() {
+			return nil
+		}
+		select {
+		case <-ctx.Done():
+			_ = m.Close()
+			t.mu.Lock()
+			t.master = nil
+			if t.sessionCancel != nil {
+				t.sessionCancel()
+			}
+			t.sessionCtx, t.sessionCancel = nil, nil
+			t.mu.Unlock()
+			return ctx.Err()
+		case <-time.After(10 * time.Millisecond):
+		}
+		if time.Now().After(deadline) {
+			_ = m.Close()
+			t.mu.Lock()
+			t.master = nil
+			if t.sessionCancel != nil {
+				t.sessionCancel()
+			}
+			t.sessionCtx, t.sessionCancel = nil, nil
+			t.mu.Unlock()
+			return fmt.Errorf("ice104 STARTDT confirmation timeout (%s) to %s",
+				cfg.T0, cfg.remoteAddr())
+		}
+	}
 }
 
-func (t *ICE104Transport) readUFrame(ctx context.Context, expected byte) error {
-	deadline, ok := ctx.Deadline()
-	if !ok {
-		deadline = time.Now().Add(t.cfg.T1)
+// sessionContext returns (lazily creating) the background context that owns
+// the master session lifetime.
+func (t *ICE104Transport) sessionContext() context.Context {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if t.sessionCtx == nil {
+		t.sessionCtx, t.sessionCancel = context.WithCancel(context.Background())
 	}
-	_ = t.conn.SetReadDeadline(deadline)
+	return t.sessionCtx
+}
 
-	buf := make([]byte, 6)
-	if _, err := io.ReadFull(t.conn, buf); err != nil {
+// Disconnect stops the session and the periodic tasks.
+func (t *ICE104Transport) Disconnect() error {
+	t.stopOnce.Do(func() {
+		close(t.stopCh)
+	})
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if t.sessionCancel != nil {
+		t.sessionCancel()
+	}
+	if t.master != nil {
+		err := t.master.Close()
+		t.master = nil
 		return err
-	}
-	if buf[0] != startByte || buf[1] != 0x04 {
-		return fmt.Errorf("invalid U-frame header")
-	}
-	if buf[2] != expected {
-		return fmt.Errorf("unexpected U-frame 0x%02x", buf[2])
 	}
 	return nil
 }
 
-func (t *ICE104Transport) sendIFrame(ctx context.Context, asdu []byte) error {
-	t.writeMu.Lock()
-	defer t.writeMu.Unlock()
-
-	if t.conn == nil {
-		return fmt.Errorf("not connected")
-	}
-
-	send := t.sendSeq.Load()
-	t.sendSeq.Add(1)
-	recv := t.recvSeq.Load()
-	ctrl := make([]byte, 4)
-	binary.LittleEndian.PutUint16(ctrl[0:2], uint16((send<<1)&0xFFFF))
-	binary.LittleEndian.PutUint16(ctrl[2:4], uint16((recv<<1)&0xFFFF))
-
-	apduLen := 4 + len(asdu)
-	// IEC 60870-5-104 长度域为单字节（标准上限 253），超长帧无法编码
-	if apduLen > 255 {
-		return fmt.Errorf("APDU too large: %d bytes (max 255)", apduLen)
-	}
-	frame := make([]byte, 0, apduLen+2)
-	frame = append(frame, startByte, byte(apduLen))
-	frame = append(frame, ctrl...)
-	frame = append(frame, asdu...)
-
-	deadline, ok := ctx.Deadline()
-	if !ok {
-		deadline = time.Now().Add(t.cfg.T1)
-	}
-	_ = t.conn.SetWriteDeadline(deadline)
-	_, err := t.conn.Write(frame)
-	return err
+// IsConnected reports whether STARTDT is confirmed right now.
+func (t *ICE104Transport) IsConnected() bool {
+	t.mu.Lock()
+	m := t.master
+	t.mu.Unlock()
+	return m != nil && m.IsActive()
 }
 
-func (t *ICE104Transport) readLoop(ctx context.Context) {
-	defer t.readWG.Done()
-	decoder := NewICE104Decoder()
+// GetConnectionMetrics reports transport-level connection metrics.
+func (t *ICE104Transport) GetConnectionMetrics() (connectionSeconds int64, reconnectCount int64, localAddr string, remoteAddr string, lastDisconnectTime time.Time) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	cfg := t.cfg
+	if !t.connectTime.IsZero() {
+		connectionSeconds = int64(time.Since(t.connectTime).Seconds())
+	}
+	return connectionSeconds, t.reconnectCount.Load(), t.localAddr, cfg.remoteAddr(), t.lastDisconnectTime
+}
 
+// startPeriodicTasks launches the background general interrogation and
+// clock synchronisation loops; both stop when stopCh is closed.
+func (t *ICE104Transport) startPeriodicTasks() {
+	cfg := t.currentCfg()
+	if cfg.GeneralCallInterval > 0 {
+		go func(interval time.Duration) {
+			ticker := time.NewTicker(interval)
+			defer ticker.Stop()
+			for {
+				select {
+				case <-t.stopCh:
+					return
+				case <-ticker.C:
+					ctx, cancel := context.WithTimeout(context.Background(), cfg.T1)
+					_ = t.GeneralInterrogate(ctx)
+					cancel()
+				}
+			}
+		}(cfg.GeneralCallInterval)
+	}
+	if cfg.ClockSyncInterval > 0 {
+		go func(interval time.Duration) {
+			ticker := time.NewTicker(interval)
+			defer ticker.Stop()
+			for {
+				select {
+				case <-t.stopCh:
+					return
+				case <-ticker.C:
+					t.mu.Lock()
+					m := t.master
+					t.mu.Unlock()
+					if m != nil && m.IsActive() {
+						err := m.ClockSynchronizationCmd(
+							asdu.CauseOfTransmission{Cause: asdu.Activation},
+							asdu.CommonAddr(cfg.CommonAddress), time.Now())
+						if err != nil {
+							zap.L().Debug("[ICE104] clock sync failed", zap.Error(err))
+						}
+					}
+				}
+			}
+		}(cfg.ClockSyncInterval)
+	}
+}
+
+// GeneralInterrogate performs C_IC_NA_1 and waits for the activation-term
+// confirmation. A timeout is logged but not returned as an error so the
+// caller can still use whatever has already arrived in the cache.
+func (t *ICE104Transport) GeneralInterrogate(ctx context.Context) error {
+	t.mu.Lock()
+	m := t.master
+	t.mu.Unlock()
+	if m == nil || !m.IsActive() {
+		return fmt.Errorf("ice104 not connected")
+	}
+	cfg := t.currentCfg()
+
+	t.giMu.Lock()
+	defer t.giMu.Unlock()
+	t.giConCh = make(chan struct{}, 1)
+	t.giTermCh = make(chan struct{}, 1)
+
+	if err := m.InterrogationCmd(
+		asdu.CauseOfTransmission{Cause: asdu.Activation},
+		asdu.CommonAddr(cfg.CommonAddress), asdu.QOIStation); err != nil {
+		return fmt.Errorf("ice104 general interrogation send: %w", err)
+	}
+
+	select {
+	case <-t.giTermCh:
+		return nil
+	case <-ctx.Done():
+		zap.L().Debug("[ICE104] general interrogation timed out", zap.Error(ctx.Err()))
+		return nil
+	}
+}
+
+// waitCommandCon waits for the activation confirmation of a control command.
+func (t *ICE104Transport) waitCommandCon(ctx context.Context, ti asdu.TypeID, ioa uint32) error {
+	deadline := time.NewTimer(t.currentCfg().T1)
+	defer deadline.Stop()
 	for {
 		select {
 		case <-ctx.Done():
-			return
-		default:
-		}
-
-		if t.conn == nil {
-			return
-		}
-
-		_ = t.conn.SetReadDeadline(time.Now().Add(t.cfg.T3))
-		header := make([]byte, 2)
-		if _, err := io.ReadFull(t.conn, header); err != nil {
-			if ctx.Err() != nil {
-				return
+			return ctx.Err()
+		case <-deadline.C:
+			return fmt.Errorf("ice104 control confirmation timeout TI=%d IOA=%d", ti, ioa)
+		case ev := <-t.cmdCh:
+			if ev.typeID != ti || ev.ioa != ioa {
+				continue
 			}
-			t.connected.Store(false)
-			return
-		}
-		if header[0] != startByte {
-			continue
-		}
-		length := int(header[1])
-		if length < 4 {
-			continue
-		}
-		body := make([]byte, length)
-		if _, err := io.ReadFull(t.conn, body); err != nil {
-			if ctx.Err() != nil {
-				return
+			if ev.negative {
+				return fmt.Errorf("ice104 control rejected TI=%d IOA=%d", ti, ioa)
 			}
-			t.connected.Store(false)
-			return
-		}
-
-		if err := t.handleAPDU(decoder, body); err != nil {
-			zap.L().Debug("[ICE104] handle APDU", zap.Error(err))
+			return nil
 		}
 	}
 }
 
-func (t *ICE104Transport) handleAPDU(decoder *ICE104Decoder, apdu []byte) error {
-	if len(apdu) < 4 {
-		return fmt.Errorf("short APDU")
+// sendControl sends one control step (select or execute) for the given TI.
+func (t *ICE104Transport) sendControl(ctx context.Context, ti asdu.TypeID, ioa uint32, value any, isSelect bool) error {
+	t.mu.Lock()
+	m := t.master
+	t.mu.Unlock()
+	if m == nil || !m.IsActive() {
+		return fmt.Errorf("ice104 not connected")
 	}
+	ca := asdu.CommonAddr(t.currentCfg().CommonAddress)
+	coa := asdu.CauseOfTransmission{Cause: asdu.Activation}
 
-	ctrl0 := apdu[0]
-	switch ctrl0 & 0x03 {
-	case 0x03:
-		// U-frame
-		return nil
-	case 0x01:
-		// S-frame
-		recv := binary.LittleEndian.Uint16(apdu[2:4]) >> 1
-		t.recvSeq.Store(uint32(recv))
-		return nil
+	var err error
+	switch ti {
+	case asdu.C_SC_NA_1:
+		state, _ := value.(bool)
+		err = asdu.SingleCmd(m, ti, coa, ca, asdu.SingleCommandInfo{
+			Ioa: asdu.InfoObjAddr(ioa), Value: state,
+			Qoc: asdu.QualifierOfCommand{InSelect: isSelect},
+		})
+	case asdu.C_DC_NA_1:
+		cmd, _ := value.(asdu.DoubleCommand)
+		err = asdu.DoubleCmd(m, ti, coa, ca, asdu.DoubleCommandInfo{
+			Ioa: asdu.InfoObjAddr(ioa), Value: cmd,
+			Qoc: asdu.QualifierOfCommand{InSelect: isSelect},
+		})
+	case asdu.C_SE_NA_1:
+		n, _ := value.(asdu.Normalize)
+		err = asdu.SetpointCmdNormal(m, ti, coa, ca, asdu.SetpointCommandNormalInfo{
+			Ioa: asdu.InfoObjAddr(ioa), Value: n,
+			Qos: asdu.QualifierOfSetpointCmd{InSelect: isSelect},
+		})
+	case asdu.C_SE_NB_1:
+		s, _ := value.(int16)
+		err = asdu.SetpointCmdScaled(m, ti, coa, ca, asdu.SetpointCommandScaledInfo{
+			Ioa: asdu.InfoObjAddr(ioa), Value: s,
+			Qos: asdu.QualifierOfSetpointCmd{InSelect: isSelect},
+		})
+	case asdu.C_SE_NC_1:
+		f, _ := value.(float32)
+		err = asdu.SetpointCmdFloat(m, ti, coa, ca, asdu.SetpointCommandFloatInfo{
+			Ioa: asdu.InfoObjAddr(ioa), Value: f,
+			Qos: asdu.QualifierOfSetpointCmd{InSelect: isSelect},
+		})
+	case asdu.C_RC_NA_1:
+		cmd, _ := value.(asdu.StepCommand)
+		err = asdu.StepCmd(m, ti, coa, ca, asdu.StepCommandInfo{
+			Ioa: asdu.InfoObjAddr(ioa), Value: cmd,
+			Qoc: asdu.QualifierOfCommand{InSelect: isSelect},
+		})
+	case asdu.C_BO_NA_1:
+		bits, _ := value.(uint32)
+		// Note: the library's BitsString32CommandInfo carries no QOC, so
+		// select/execute frames are identical for C_BO; stations that
+		// require SBO with qualifier will reject the select step.
+		err = asdu.BitsString32Cmd(m, ti, coa, ca, asdu.BitsString32CommandInfo{
+			Ioa: asdu.InfoObjAddr(ioa), Value: bits,
+		})
+	default:
+		return fmt.Errorf("ice104 unsupported control TI=%d", ti)
 	}
-
-	// I-frame (ctrl0&0x01 == 0)
-	send := binary.LittleEndian.Uint16(apdu[0:2]) >> 1
-	recv := binary.LittleEndian.Uint16(apdu[2:4]) >> 1
-	t.recvSeq.Store(uint32(send))
-	t.sendSeq.Store(uint32(recv))
-
-	asdu := apdu[4:]
-	if len(asdu) < 6 {
-		return nil
-	}
-
-	typeID := asdu[0]
-	vsq := asdu[1]
-	count := int(vsq & 0x7F)
-	sq := vsq&0x80 != 0
-	payload := asdu[6:]
-
-	points, err := decoder.DecodeInformationObject(typeID, payload, sq, count)
 	if err != nil {
-		return err
+		_ = ctx
+		return fmt.Errorf("ice104 control send TI=%d IOA=%d: %w", ti, ioa, err)
 	}
-	if len(points) == 0 {
-		return nil
-	}
-
-	t.cacheMu.Lock()
-	for _, p := range points {
-		key := decoder.PointKey(p.TypeID, p.IOA)
-		t.cache[key] = p
-	}
-	t.cacheMu.Unlock()
 	return nil
 }
 
-func buildASDU(typeID byte, count int, cot uint16, ca uint16, info []byte) []byte {
-	vsq := byte(count & 0x7F)
-	out := make([]byte, 0, 6+len(info))
-	out = append(out, typeID, vsq)
-	out = append(out, byte(cot&0xFF), byte((cot>>8)&0xFF))
-	out = append(out, byte(ca&0xFF), byte((ca>>8)&0xFF))
-	out = append(out, info...)
-	return out
+// WriteControl performs the full select-before-operate flow:
+// select (ACT) → ActCon → execute (ACT) → ActCon.
+func (t *ICE104Transport) WriteControl(ctx context.Context, ti asdu.TypeID, ioa uint32, value any) error {
+	selectCtx, cancel := context.WithTimeout(ctx, t.currentCfg().T1)
+	defer cancel()
+	if err := t.sendControl(selectCtx, ti, ioa, value, true); err != nil {
+		return err
+	}
+	if err := t.waitCommandCon(selectCtx, ti, ioa); err != nil {
+		return fmt.Errorf("ice104 select failed IOA=%d: %w", ioa, err)
+	}
+
+	execCtx, cancel2 := context.WithTimeout(ctx, t.currentCfg().T1)
+	defer cancel2()
+	if err := t.sendControl(execCtx, ti, ioa, value, false); err != nil {
+		return err
+	}
+	if err := t.waitCommandCon(execCtx, ti, ioa); err != nil {
+		return fmt.Errorf("ice104 execute failed IOA=%d: %w", ioa, err)
+	}
+	t.recordWriteEcho(ti, ioa, value)
+	return nil
+}
+
+// recordWriteEcho stores the confirmed command value for write-only point
+// reads.
+func (t *ICE104Transport) recordWriteEcho(ti asdu.TypeID, ioa uint32, value any) {
+	var v any
+	switch ti {
+	case asdu.C_SC_NA_1:
+		v, _ = value.(bool)
+	case asdu.C_DC_NA_1:
+		if cmd, ok := value.(asdu.DoubleCommand); ok {
+			v = int(cmd)
+		}
+	case asdu.C_SE_NA_1:
+		if n, ok := value.(asdu.Normalize); ok {
+			v = float64(n) / 32768.0
+		}
+	case asdu.C_SE_NB_1:
+		v, _ = value.(int16)
+	case asdu.C_SE_NC_1:
+		if f, ok := value.(float32); ok {
+			v = float64(f)
+		}
+	case asdu.C_RC_NA_1:
+		if cmd, ok := value.(asdu.StepCommand); ok {
+			v = int(cmd)
+		}
+	case asdu.C_BO_NA_1:
+		if bits, ok := value.(uint32); ok {
+			v = bits
+		}
+	default:
+		return
+	}
+	t.writeEchoMu.Lock()
+	t.writeEcho[t.decoder.PointKey(ti, ioa)] = cachedPoint{
+		TypeID: ti, IOA: ioa, Value: v, Quality: "Good", TS: time.Now(),
+	}
+	t.writeEchoMu.Unlock()
+}
+
+// GetWriteEcho returns the echo of the last confirmed control command.
+func (t *ICE104Transport) GetWriteEcho(ti asdu.TypeID, ioa uint32) (cachedPoint, bool) {
+	t.writeEchoMu.RLock()
+	defer t.writeEchoMu.RUnlock()
+	cp, ok := t.writeEcho[t.decoder.PointKey(ti, ioa)]
+	return cp, ok
+}
+
+// localAddrString returns the current local TCP address, if connected.
+func (t *ICE104Transport) localAddrString() string {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if t.master != nil {
+		if conn := t.master.UnderlyingConn(); conn != nil {
+			if addr := conn.LocalAddr(); addr != nil {
+				if tcp, ok := addr.(*net.TCPAddr); ok {
+					return tcp.IP.String()
+				}
+			}
+		}
+	}
+	return ""
+}
+
+// UpdateConfig atomically replaces the device config (used by SetDeviceConfig
+// merges). Concurrent readers snapshot it via currentCfg().
+func (t *ICE104Transport) UpdateConfig(cfg deviceConfig) {
+	t.mu.Lock()
+	changed := cfg != t.cfg
+	t.mu.Unlock()
+	if !changed {
+		return
+	}
+	t.mu.Lock()
+	t.cfg = cfg
+	t.mu.Unlock()
+}
+
+// currentCfg returns a snapshot of the device config.
+func (t *ICE104Transport) currentCfg() deviceConfig {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	return t.cfg
+}
+
+// ScheduleReconnect triggers a single-flight reconnect when the session is
+// down. It never blocks the caller; the attempt runs in the background.
+func (t *ICE104Transport) ScheduleReconnect() {
+	if t.IsConnected() {
+		return
+	}
+	if !t.reconnectMu.TryLock() {
+		return // an attempt is already in flight
+	}
+	go func() {
+		defer t.reconnectMu.Unlock()
+		if t.IsConnected() {
+			return
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), t.currentCfg().T0)
+		defer cancel()
+		if err := t.Connect(ctx); err != nil {
+			zap.L().Warn("[ICE104] reconnect failed",
+				zap.String("remote", t.currentCfg().remoteAddr()), zap.Error(err))
+		}
+	}()
 }

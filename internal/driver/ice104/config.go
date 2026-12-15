@@ -17,6 +17,7 @@ type deviceConfig struct {
 	T1                  time.Duration
 	T2                  time.Duration
 	T3                  time.Duration
+	K                   int
 	W                   int
 	MaxRetries          int
 	RetryInterval       time.Duration
@@ -34,6 +35,7 @@ func parseDeviceConfig(raw map[string]any) deviceConfig {
 		T1:                  15 * time.Second,
 		T2:                  10 * time.Second,
 		T3:                  20 * time.Second,
+		K:                   12,
 		W:                   7,
 		MaxRetries:          3,
 		RetryInterval:       time.Second,
@@ -45,7 +47,7 @@ func parseDeviceConfig(raw map[string]any) deviceConfig {
 		cfg.IP = v
 	}
 	cfg.Port = intFromAny(raw["port"], cfg.Port)
-	commonAddress := intFromAny(raw["commonAddress"], int(cfg.CommonAddress))
+	commonAddress := intFromAny(firstAny(raw, "commonAddress", "common_address", "ca"), int(cfg.CommonAddress))
 	if commonAddress < 0 {
 		commonAddress = 0
 	} else if commonAddress > 65535 {
@@ -59,14 +61,30 @@ func parseDeviceConfig(raw map[string]any) deviceConfig {
 	cfg.T1 = secondsFromAny(raw["t1"], cfg.T1)
 	cfg.T2 = secondsFromAny(raw["t2"], cfg.T2)
 	cfg.T3 = secondsFromAny(raw["t3"], cfg.T3)
+	cfg.K = intFromAny(raw["k"], cfg.K)
+	if cfg.K < 1 {
+		cfg.K = 1
+	}
 	cfg.W = intFromAny(raw["w"], cfg.W)
-	cfg.MaxRetries = intFromAny(raw["maxRetries"], cfg.MaxRetries)
-	cfg.RetryInterval = millisFromAny(raw["retryInterval"], cfg.RetryInterval)
+	if cfg.W < 1 {
+		cfg.W = 1
+	}
+	cfg.MaxRetries = intFromAny(firstAny(raw, "maxRetries", "max_retries"), cfg.MaxRetries)
+	cfg.RetryInterval = millisFromAny(firstAny(raw, "retryInterval", "retry_interval"), cfg.RetryInterval)
 	return cfg
 }
 
 func (c deviceConfig) remoteAddr() string {
 	return fmt.Sprintf("%s:%d", c.IP, c.Port)
+}
+
+func firstAny(cfg map[string]any, keys ...string) any {
+	for _, key := range keys {
+		if v, ok := cfg[key]; ok {
+			return v
+		}
+	}
+	return nil
 }
 
 func intFromAny(v any, fallback int) int {
