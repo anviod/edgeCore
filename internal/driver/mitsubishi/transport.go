@@ -168,31 +168,27 @@ func (t *MCTransport) transact(frame []byte) ([]byte, error) {
 		return nil, fmt.Errorf("mitsubishi write failed: %w", err)
 	}
 
-	buf := make([]byte, 4096)
-	n, err := io.ReadAtLeast(conn, buf, 11)
+	resp, err := readFrame(conn)
 	if err != nil {
+		// 帧未读完整就断开连接，避免残留字节错位到下一次请求。
 		t.markDisconnected()
 		return nil, fmt.Errorf("mitsubishi read failed: %w", err)
 	}
+	return resp, nil
+}
 
-	for n < len(buf) {
-		_ = conn.SetDeadline(time.Now().Add(100 * time.Millisecond))
-		m, err := conn.Read(buf[n:])
-		if m > 0 {
-			n += m
-		}
-		if err != nil {
-			break
-		}
-		if n >= 11 {
-			dataLen := int(binary.LittleEndian.Uint16(buf[7:9]))
-			if n >= 9+dataLen {
-				break
-			}
-		}
+// readFrame 按 3E 帧头中的数据长度（字节 7-8，自结束代码起算）读取一个完整响应。
+func readFrame(r io.Reader) ([]byte, error) {
+	header := make([]byte, 9)
+	if _, err := io.ReadFull(r, header); err != nil {
+		return nil, err
 	}
-
-	return append([]byte(nil), buf[:n]...), nil
+	resp := make([]byte, len(header)+int(binary.LittleEndian.Uint16(header[7:9])))
+	copy(resp, header)
+	if _, err := io.ReadFull(r, resp[len(header):]); err != nil {
+		return nil, err
+	}
+	return resp, nil
 }
 
 func (t *MCTransport) markDisconnected() {

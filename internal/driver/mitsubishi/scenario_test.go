@@ -54,6 +54,68 @@ func TestScenario_TransactionFailureMarksDisconnected(t *testing.T) {
 	assert.False(t, transport.IsConnected())
 }
 
+// servePieces 对每个请求依次发送 pieces，相邻两段之间等待 gap，模拟响应被拆成多个 TCP 段。
+func servePieces(server net.Conn, gap time.Duration, pieces ...[]byte) {
+	req := make([]byte, 512)
+	for {
+		if _, err := server.Read(req); err != nil {
+			return
+		}
+		for i, piece := range pieces {
+			if i > 0 {
+				time.Sleep(gap)
+			}
+			if _, err := server.Write(piece); err != nil {
+				return
+			}
+		}
+	}
+}
+
+func TestScenario_SplitResponseIsReadWithinTimeout(t *testing.T) {
+	resp := []byte{0xD0, 0x00, 0x00, 0xFF, 0xFF, 0x03, 0x00, 0x04, 0x00, 0x00, 0x00, 0x34, 0x12}
+	addr, err := ParseAddress("D100")
+	require.NoError(t, err)
+
+	for _, split := range []int{1, 9, 11, 12} {
+		t.Run(strconv.Itoa(split), func(t *testing.T) {
+			client, server := net.Pipe()
+			defer client.Close()
+			defer server.Close()
+			go servePieces(server, 150*time.Millisecond, resp[:split], resp[split:])
+
+			transport := NewMCTransport(driverConfig{ip: "127.0.0.1", port: 5000, timeout: 2 * time.Second})
+			transport.conn = client
+			transport.connected.Store(true)
+
+			for i := 0; i < 2; i++ {
+				data, err := transport.ReadRaw(addr, 2, false)
+				require.NoError(t, err)
+				assert.Equal(t, []byte{0x34, 0x12}, data)
+			}
+			assert.True(t, transport.IsConnected())
+		})
+	}
+}
+
+func TestScenario_TruncatedResponseMarksDisconnected(t *testing.T) {
+	client, server := net.Pipe()
+	defer client.Close()
+	defer server.Close()
+	// 帧头声明 4 字节数据，实际只发送结束代码的 2 字节。
+	go servePieces(server, 0, []byte{0xD0, 0x00, 0x00, 0xFF, 0xFF, 0x03, 0x00, 0x04, 0x00, 0x00, 0x00})
+
+	transport := NewMCTransport(driverConfig{ip: "127.0.0.1", port: 5000, timeout: 200 * time.Millisecond})
+	transport.conn = client
+	transport.connected.Store(true)
+
+	addr, err := ParseAddress("D100")
+	require.NoError(t, err)
+	_, err = transport.ReadRaw(addr, 2, false)
+	require.Error(t, err)
+	assert.False(t, transport.IsConnected())
+}
+
 func TestScenario_InvalidAddressReadPoints(t *testing.T) {
 	mock := NewMockPLC()
 	addr, err := mock.Start()
